@@ -111,6 +111,10 @@ mod os {
     }
 
     /// Gives `path` the protected ACL.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the account or the change is refused by Windows.
     pub fn protect(path: &Path) -> Result<(), String> {
         let whoami = output(
             "whoami.exe",

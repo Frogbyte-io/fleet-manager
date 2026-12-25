@@ -59,6 +59,9 @@ impl NodeState {
         let key_path = dir.join("node.key");
         let key_pair = match std::fs::read_to_string(&key_path) {
             Ok(document) => {
+                // Windows has no mode to read: the directory's access list,
+                // which the key inherits, was just replaced.
+                #[cfg(unix)]
                 check_owner_only(&key_path)?;
                 let bytes = hex_decode(document.trim())
                     .map_err(|_| format!("the stored key {} is not hex", key_path.display()))?;
@@ -167,26 +170,20 @@ fn restrict_owner_only(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_owner_only(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
-            .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
-            .permissions()
-            .mode()
-            & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "the key file {} is too exposed (mode {mode:04o})",
-                path.display()
-            ));
-        }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "the key file {} is too exposed (mode {mode:04o})",
+            path.display()
+        ));
     }
-    // Windows has no mode to read: `restrict_owner_only` just replaced the
-    // directory's access list, which is what the key inherits.
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 

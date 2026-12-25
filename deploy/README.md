@@ -135,7 +135,9 @@ pinned versions are the same ones CI pins in
 
 - **From a GitHub release (preferred).** Every merge to `main` publishes a
   release tagged `v<version>-<commit>` with `fleetctl-linux-x86_64`,
-  `fleetctl-linux-aarch64`, `fleetctl-windows-x86_64.exe`, and `SHA256SUMS`.
+  `fleetctl-linux-aarch64`, `fleetctl-windows-x86_64.exe`, the Windows node's
+  `fleetd-windows-x86_64.exe` and `fleetd-background-windows-x86_64.exe`
+  ([windows-node.md](../docs/operations/windows-node.md)), and `SHA256SUMS`.
   Pick the release whose commit matches your controller. The binaries and
   `SHA256SUMS` come over HTTPS from GitHub, so the checksum also shows the
   file is the one the release workflow built. The Linux binaries are static

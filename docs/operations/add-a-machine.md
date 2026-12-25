@@ -16,6 +16,10 @@ the command cannot be used. When something fails, the full runbooks explain
 why: [fleet-pilot.md](fleet-pilot.md) (Linux) and
 [windows-workstations.md](windows-workstations.md) (Windows).
 
+On Windows there is also a way without an SSH server or elevation, which so
+far covers connection and inventory only:
+[windows-node.md](windows-node.md).
+
 ## Rules for the agent
 
 - **Ask, don't guess, the controller URL.** It comes from the operator.

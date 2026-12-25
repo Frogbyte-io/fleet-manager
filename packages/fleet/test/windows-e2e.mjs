@@ -32,8 +32,14 @@ const server = createServer(async (request, response) => {
   for await (const chunk of request) text += chunk;
   const route = `${request.method} ${request.url}`;
   const answer = (status, data) => {
-    response.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
-    response.end(JSON.stringify(status < 300 ? { data } : { code: 'refused', message: 'mock' }));
+    const body = JSON.stringify(status < 300 ? { data } : { code: 'refused', message: 'mock' });
+    // As the controller answers; fleetd's client does not read chunks.
+    response.writeHead(status, {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+      connection: 'close',
+    });
+    response.end(body);
   };
   const asset = request.url.split('/').pop();
   if (bytes[asset]) return response.end(bytes[asset]);

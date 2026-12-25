@@ -10,6 +10,8 @@ pub mod gateway;
 pub mod http;
 pub mod inventory;
 pub mod journal;
+// The surface needs a Unix socket; elsewhere it only says so.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub mod local;
 pub mod probes;
 pub mod session;
@@ -26,6 +28,7 @@ use std::process::ExitCode;
 /// # Errors
 ///
 /// Returns a caller-safe failure detail.
+#[allow(clippy::too_many_lines)]
 pub async fn run(command: Command) -> Result<(), String> {
     match command {
         Command::BackgroundStatus(dir) => {
