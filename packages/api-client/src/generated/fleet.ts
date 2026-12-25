@@ -7002,6 +7002,20 @@ export interface RegisterGuestRequest {
 }
 
 /**
+ * The registration of a machine reached only through its own `fleetd`.
+ */
+export interface RegisterNodeMachineRequest {
+  /** Operator notes. */
+  description?: string;
+  /** Initial groups. */
+  groups?: string[];
+  /** The machine's unique name. */
+  name: string;
+  /** Initial tags. */
+  tags?: string[];
+}
+
+/**
  * What registering an existing VM will record, and the token that binds it.
  */
 export interface RegisterReviewDto {
@@ -18359,6 +18373,77 @@ const res = await fetch(getReviewMachineCreateUrl(),
 
   const data: reviewMachineCreateResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as reviewMachineCreateResponse
+}
+
+
+
+export type registerNodeMachineResponse201 = {
+  data: ResourceMachineDto
+  status: 201
+}
+
+export type registerNodeMachineResponse400 = {
+  data: ApiError
+  status: 400
+}
+
+export type registerNodeMachineResponse403 = {
+  data: ApiError
+  status: 403
+}
+
+export type registerNodeMachineResponse409 = {
+  data: ApiError
+  status: 409
+}
+
+export type registerNodeMachineResponseSuccess = (registerNodeMachineResponse201) & {
+  headers: Headers;
+};
+export type registerNodeMachineResponseError = (registerNodeMachineResponse400 | registerNodeMachineResponse403 | registerNodeMachineResponse409) & {
+  headers: Headers;
+};
+
+export type registerNodeMachineResponse = (registerNodeMachineResponseSuccess | registerNodeMachineResponseError)
+
+export const getRegisterNodeMachineUrl = () => {
+
+
+
+
+  return `/api/v1/machines/node`
+}
+
+/**
+ * # Errors
+ *
+ * Returns the public error envelope on refusal or backend failure.
+ * @summary Registers a machine reached only through its own `fleetd`, with no SSH
+endpoint. It reads `agentless` until its node enrolls with a token from
+`createEnrollmentToken`.
+ */
+export const registerNodeMachine = async (registerNodeMachineRequest: RegisterNodeMachineRequest, options?: RequestInit): Promise<registerNodeMachineResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+const res = await fetch(getRegisterNodeMachineUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(registerNodeMachineRequest)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: registerNodeMachineResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as registerNodeMachineResponse
 }
 
 
