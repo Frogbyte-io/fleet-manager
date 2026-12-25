@@ -14,6 +14,8 @@ pub mod local;
 pub mod probes;
 pub mod session;
 pub mod state;
+pub mod supervisor;
+pub mod windows;
 
 use std::io::Read as _;
 use std::process::ExitCode;
@@ -26,6 +28,26 @@ use std::process::ExitCode;
 /// Returns a caller-safe failure detail.
 pub async fn run(command: Command) -> Result<(), String> {
     match command {
+        Command::BackgroundStatus(dir) => {
+            let running = supervisor::is_running(&state_dir(dir.as_deref()))?;
+            println!("{}", if running { "running" } else { "stopped" });
+            Ok(())
+        }
+        Command::BackgroundStop(dir) => {
+            let was_running = supervisor::stop(
+                &state_dir(dir.as_deref()),
+                std::time::Duration::from_secs(20),
+            )?;
+            println!(
+                "{}",
+                if was_running {
+                    "stopped"
+                } else {
+                    "not running"
+                }
+            );
+            Ok(())
+        }
         Command::Enroll(args) => {
             let controller = http::Controller::parse(&args.controller)?;
             let node_state = state::NodeState::open(&state_dir(args.state_dir.as_deref()))?;
@@ -116,6 +138,10 @@ pub async fn run(command: Command) -> Result<(), String> {
 
 /// A parsed command line.
 pub enum Command {
+    /// Whether the background program runs on the state directory.
+    BackgroundStatus(Option<String>),
+    /// Stop the background program on the state directory.
+    BackgroundStop(Option<String>),
     /// One-time enrollment against a controller.
     Enroll(EnrollArgs),
     /// The gateway run loop.

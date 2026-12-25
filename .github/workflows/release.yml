@@ -142,6 +142,11 @@ jobs:
           set -euo pipefail
           rustc --version
           cargo build --release --locked -p fleetctl --target "${TARGET}"
+          # The per-user node ships for Windows only (ADR 0022); Linux nodes
+          # install fleetd from the controller image.
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cargo build --release --locked -p fleetd --bins --target "${TARGET}"
+          fi
 
       - name: Stage and check the binary
         shell: bash
@@ -164,7 +169,19 @@ jobs:
             echo "::error::dist/${ASSET} is dynamically linked; the release ships static Linux binaries"
             exit 1
           fi
-          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256" && cat "${ASSET}.sha256")
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            for program in fleetd fleetd-background; do
+              cp "target/${TARGET}/release/${program}.exe" "dist/${program}-windows-x86_64.exe"
+            done
+            reported="$(./dist/fleetd-windows-x86_64.exe --version | tr -d '\r')"
+            if [ "${reported}" != "fleetd ${VERSION}" ]; then
+              echo "::error::the binary reports '${reported}', expected 'fleetd ${VERSION}'"
+              exit 1
+            fi
+          fi
+          cd dist
+          for file in *; do sha256sum "${file}" > "${file}.sha256"; done
+          cat ./*.sha256
 
       - uses: actions/upload-artifact@v7
         with:
@@ -199,9 +216,9 @@ jobs:
           # the bytes built.
           cat ./*.sha256 | sha256sum --check --strict -
           rm ./*.sha256
-          sha256sum fleetctl-* > SHA256SUMS
+          sha256sum fleetctl-* fleetd-* > SHA256SUMS
           cat SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" -eq 3 ] || { echo "::error::expected three binaries"; exit 1; }
+          [ "$(wc -l < SHA256SUMS)" -eq 5 ] || { echo "::error::expected five binaries"; exit 1; }
 
       - name: Check for an existing release
         id: existing
@@ -235,6 +252,8 @@ jobs:
             dist/fleetctl-linux-x86_64
             dist/fleetctl-linux-aarch64
             dist/fleetctl-windows-x86_64.exe
+            dist/fleetd-windows-x86_64.exe
+            dist/fleetd-background-windows-x86_64.exe
             dist/SHA256SUMS
 
       - name: Create the release
@@ -281,6 +300,8 @@ jobs:
             fleetctl-linux-x86_64 \
             fleetctl-linux-aarch64 \
             fleetctl-windows-x86_64.exe \
+            fleetd-windows-x86_64.exe \
+            fleetd-background-windows-x86_64.exe \
             SHA256SUMS
 
   latest:

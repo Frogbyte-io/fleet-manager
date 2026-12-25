@@ -160,6 +160,10 @@ fn restrict_owner_only(path: &Path) -> Result<(), String> {
         std::fs::set_permissions(path, permissions)
             .map_err(|error| format!("cannot restrict {}: {error}", path.display()))?;
     }
+    // Reapplied on every open, so a loosened directory is closed again
+    // before the key in it is used.
+    #[cfg(windows)]
+    crate::windows::protect(path)?;
     Ok(())
 }
 
@@ -179,6 +183,10 @@ fn check_owner_only(path: &Path) -> Result<(), String> {
             ));
         }
     }
+    // Windows has no mode to read: `restrict_owner_only` just replaced the
+    // directory's access list, which is what the key inherits.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

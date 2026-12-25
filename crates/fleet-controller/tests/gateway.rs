@@ -1347,3 +1347,55 @@ async fn a_nodes_result_payload_and_fault_message_are_scrubbed_before_storage() 
     );
     sink.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_node_only_machine_registers_enrolls_and_connects() {
+    let harness = harness().await;
+    let (status, body) = harness
+        .post_json(
+            "/api/v1/machines/node",
+            json!({ "name": "laptop", "tags": ["windows"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let machine_id = body["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["data"]["machineStatus"], "agentless", "{body}");
+    let endpoints = body["data"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1, "{body}");
+    assert_eq!(endpoints[0]["kind"], "fleetd", "{body}");
+
+    // A taken name is the caller's to fix, not a controller failure.
+    let (status, body) = harness
+        .post_json("/api/v1/machines/node", json!({ "name": "laptop" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("already taken"));
+
+    // The caller cannot choose the endpoint.
+    let (status, _) = harness
+        .post_json(
+            "/api/v1/machines/node",
+            json!({ "name": "other", "endpoints": [{ "kind": "ssh", "reference": "a@b:22" }] }),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status}");
+
+    let (status, body) = harness
+        .post_json(
+            &format!("/api/v1/machines/{machine_id}/node/enrollments"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["data"]["token"].as_str().unwrap().to_owned();
+    let state_dir = tempfile::tempdir().unwrap();
+    let base = format!("http://{}", harness.address);
+    let state = fleetd::state::NodeState::open(state_dir.path()).unwrap();
+    let controller = fleetd::http::Controller::parse(&base).unwrap();
+    tokio::task::spawn_blocking(move || fleetd::session::enroll(&controller, &state, &token))
+        .await
+        .unwrap()
+        .unwrap();
+    let enrolled = fleetd::state::NodeState::open(state_dir.path()).unwrap();
+    assert_eq!(enrolled.machine_id(), Some(machine_id.as_str()));
+}

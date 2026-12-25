@@ -7,6 +7,8 @@ use fleetd::{Command, EnrollArgs, RunArgs};
 const HELP: &str = "Usage:
   fleetd enroll --controller <url> (--token <token> | --token-stdin) [--state-dir <path>]
   fleetd run --controller <url> [--state-dir <path>] [--local-group <gid>]
+  fleetd background-status [--state-dir <path>]
+  fleetd background-stop [--state-dir <path>]
   fleetd [--help|--version]
 
 --token-stdin reads the enrollment token from standard input. Automated
@@ -71,6 +73,8 @@ fn parse_args() -> Result<Command, String> {
             state_dir,
             local_group,
         })),
+        "background-status" => Ok(Command::BackgroundStatus(state_dir)),
+        "background-stop" => Ok(Command::BackgroundStop(state_dir)),
         other => Err(format!("unknown command {other:?}\n{HELP}")),
     }
 }

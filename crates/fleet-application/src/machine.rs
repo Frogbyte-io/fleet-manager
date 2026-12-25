@@ -404,6 +404,24 @@ pub struct RegisterMachine {
     pub groups: Vec<String>,
 }
 
+/// The reference of a node-only machine's endpoint. The node dials out and
+/// its identity is its enrolled key, so there is no address to record.
+pub const NODE_ENDPOINT_REFERENCE: &str = "node";
+
+/// A registration of a machine reached only through its own `fleetd`. The
+/// endpoint is not the caller's to choose.
+#[derive(Clone, Debug, Default)]
+pub struct RegisterNodeMachine {
+    /// The machine's unique name.
+    pub name: String,
+    /// Operator notes.
+    pub description: String,
+    /// Initial tags.
+    pub tags: Vec<String>,
+    /// Initial groups.
+    pub groups: Vec<String>,
+}
+
 /// A new endpoint, before identity minting.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -835,6 +853,36 @@ impl Machines {
         )
         .await?;
         Ok(machine)
+    }
+
+    /// Registers a machine that is reached only through its own `fleetd`
+    /// (ADR 0022): one node endpoint and no SSH endpoint. The machine is
+    /// agentless until its node enrolls with a separately authorized token.
+    ///
+    /// # Errors
+    ///
+    /// Fails on denial, a malformed name, tag or group, or a taken name.
+    pub async fn register_node(
+        &self,
+        authorizer: &dyn Authorizer,
+        principal: &ActingPrincipal,
+        registration: &RegisterNodeMachine,
+    ) -> Result<Machine, MachineUseCaseError> {
+        self.register(
+            authorizer,
+            principal,
+            &RegisterMachine {
+                name: registration.name.clone(),
+                description: registration.description.clone(),
+                endpoints: vec![NewEndpoint {
+                    kind: EndpointKind::Fleetd,
+                    reference: NODE_ENDPOINT_REFERENCE.to_owned(),
+                }],
+                tags: registration.tags.clone(),
+                groups: registration.groups.clone(),
+            },
+        )
+        .await
     }
 
     /// Reads one machine as the operator-facing view.

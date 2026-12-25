@@ -12,14 +12,24 @@ fleet-config = { path = "../fleet-config" }
 fleet-core = { path = "../fleet-core" }
 fleet-protocol = { path = "../fleet-protocol" }
 futures-util = "0.3.31"
-libc = "0.2"
 ring = "0.17.14"
-rustix = { version = "0.38", features = ["fs", "net", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect"] }
 uuid = { version = "1.26.0", features = ["v7"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "0.38", features = ["fs", "net", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# The system drive's size, through a safe wrapper.
+fs4 = "1.1.0"
+# The system directory from the OS, not from the caller's SystemRoot.
+known-folders = "1.4.2"
+# A job object (kill-on-close) ends fleetd with its supervisor.
+win32job = "2.1.0"
 
 [dev-dependencies]
 axum = "0.8.9"

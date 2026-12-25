@@ -1083,7 +1083,9 @@ dependencies = [
  "fleet-provider-ssh",
  "fleet-secrets",
  "fleet-storage-sqlite",
+ "fs4",
  "futures-util",
+ "known-folders",
  "libc",
  "ring",
  "rustix 0.38.44",
@@ -1094,6 +1096,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.28.0",
  "uuid",
+ "win32job",
 ]
 
 [[package]]
