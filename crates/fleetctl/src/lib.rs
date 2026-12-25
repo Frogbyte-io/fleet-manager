@@ -3981,15 +3981,12 @@ pub fn run_with_exit(invocation: &Invocation) -> Result<(String, u8), CliError> 
         // The local route: the daemon's constrained status surface, reached
         // without controller credentials. The override is explicit --url.
         #[cfg(unix)]
-        let body = local_status(&invocation.socket)?;
+        return render_routed(invocation, &local_status(&invocation.socket)?, "local")
+            .map(|text| (text, 0));
         #[cfg(not(unix))]
-        let body: Value = {
-            let _ = &invocation.socket;
-            return Err(CliError {
-                message: "the node's local surface is only available on Unix platforms".to_owned(),
-            });
-        };
-        return render_routed(invocation, &body, "local").map(|text| (text, 0));
+        return Err(CliError {
+            message: "the node's local surface is only available on Unix platforms; use `fleetctl node status`, or --url to ask the controller".to_owned(),
+        });
     }
     if invocation.command == Command::Status {
         // The explicit direct-controller override.
