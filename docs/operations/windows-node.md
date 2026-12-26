@@ -14,10 +14,10 @@ The machine must be on the controller's tailnet. In a normal PowerShell, as
 the account the coding agents use:
 
 ```powershell
-npx @frogbyte-io/fleet join http://<controller>:<port>
+npx @frogbyte/fleet@latest join http://<controller>:<port>
 ```
 
-The package is not on npm yet. Until it is, download
+Without Node.js, download
 `fleetctl-windows-x86_64.exe`, `fleetd-windows-x86_64.exe` and
 `fleetd-background-windows-x86_64.exe` from one release, check them against its
 `SHA256SUMS`, save them in one folder as `fleetctl.exe`, `fleetd.exe` and
@@ -30,6 +30,8 @@ The package is not on npm yet. Until it is, download
 `--name` sets the machine name (the hostname by default) and `--tag` adds a
 tag. Running the command again updates the programs and keeps the machine's
 identity. An install that was interrupted continues with the same machine.
+Each run also collects the machine's inventory; nothing refreshes it in between
+yet.
 
 ## What it leaves on the machine
 

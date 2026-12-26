@@ -81,6 +81,7 @@ struct FakeApi {
     identity: RefCell<Option<&'static str>>,
     exists: Cell<bool>,
     offline: Cell<bool>,
+    inventory_fails: Cell<bool>,
     posts: RefCell<Vec<String>>,
 }
 
@@ -88,6 +89,12 @@ impl NodeApi for FakeApi {
     fn get(&self, path: &str) -> Result<Option<Value>, CliError> {
         if self.offline.get() {
             return Err(error("the controller did not answer"));
+        }
+        if path == "/api/v1/operations/op-1" {
+            let failed = self.inventory_fails.get();
+            return Ok(Some(
+                json!({ "state": if failed { "failed" } else { "succeeded" } }),
+            ));
         }
         if !self.exists.get() {
             return Ok(None);
@@ -98,7 +105,7 @@ impl NodeApi for FakeApi {
             json!({ "id": "m-1", "machineStatus": "connected" })
         }))
     }
-    fn post(&self, path: &str, _: &Value) -> Result<Value, CliError> {
+    fn post(&self, path: &str, body: &Value) -> Result<Value, CliError> {
         self.posts.borrow_mut().push(path.to_owned());
         if self.offline.get() {
             return Err(error("the controller did not answer"));
@@ -106,6 +113,11 @@ impl NodeApi for FakeApi {
         if path == "/api/v1/machines/node" {
             self.exists.set(true);
             return Ok(json!({ "id": "m-1" }));
+        }
+        if path == "/api/v1/operations" {
+            assert_eq!(body["kind"], "node.inventory");
+            assert_eq!(body["payloadJson"], r#"{"machineId":"m-1"}"#);
+            return Ok(json!({ "id": "op-1" }));
         }
         if path.ends_with("/revoke") {
             *self.identity.borrow_mut() = Some("revoked");
@@ -132,9 +144,11 @@ fn an_install_registers_enrolls_starts_and_reports_connected() {
         *api.posts.borrow(),
         [
             "/api/v1/machines/node",
-            "/api/v1/machines/m-1/node/enrollments"
+            "/api/v1/machines/m-1/node/enrollments",
+            "/api/v1/operations"
         ]
     );
+    assert_eq!(summary["inventory"], true, "{summary}");
     assert!(host.running.get());
     assert!(host.autostart().unwrap().ends_with("fleetd-background.exe"));
     assert_eq!(
@@ -159,13 +173,25 @@ fn a_second_install_updates_the_binaries_and_keeps_the_identity() {
     let summary = run_install(&host, &api).unwrap();
     assert_eq!(summary["resumed"], true);
     assert_eq!(host.tokens.borrow().len(), 1);
-    assert_eq!(api.posts.borrow().len(), 2);
+    // Registered and enrolled once; the inventory is collected each time.
+    assert_eq!(api.posts.borrow().len(), 4);
     let bin = host.fleet_dir().unwrap().join("bin");
     assert_eq!(
         std::fs::read_to_string(bin.join("fleetd.exe")).unwrap(),
         "two"
     );
     assert_eq!(std::fs::read_dir(bin).unwrap().count(), BINARIES.len());
+}
+
+#[test]
+fn a_failed_inventory_is_reported_and_does_not_undo_the_install() {
+    let (host, api) = (FakeHost::new(), FakeApi::default());
+    api.inventory_fails.set(true);
+    let summary = run_install(&host, &api).unwrap();
+    assert_eq!(summary["connected"], true);
+    assert_eq!(summary["inventory"], false);
+    assert!(host.running.get());
+    assert!(render(&summary).contains("no inventory yet: operation op-1 is failed"));
 }
 
 #[test]

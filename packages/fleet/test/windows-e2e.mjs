@@ -26,7 +26,7 @@ const release = {
   ),
 };
 
-const seen = { registered: 0, enrolled: 0, challenges: 0, revoked: 0, os: null };
+const seen = { registered: 0, enrolled: 0, challenges: 0, revoked: 0, inventories: 0, os: null };
 const server = createServer(async (request, response) => {
   let text = '';
   for await (const chunk of request) text += chunk;
@@ -69,6 +69,15 @@ const server = createServer(async (request, response) => {
   if (route === 'GET /api/v1/machines/m-1') {
     return answer(200, { machineStatus: seen.challenges ? 'connected' : 'offline' });
   }
+  if (route === 'POST /api/v1/operations') {
+    assert.deepEqual(JSON.parse(text), {
+      kind: 'node.inventory',
+      payloadJson: '{"machineId":"m-1"}',
+    });
+    seen.inventories += 1;
+    return answer(201, { id: 'op-1' });
+  }
+  if (route === 'GET /api/v1/operations/op-1') return answer(200, { state: 'succeeded' });
   return answer(404);
 }).listen(0, '127.0.0.1');
 await new Promise((resolve) => server.once('listening', resolve));
@@ -79,7 +88,7 @@ const state = join(process.env.LOCALAPPDATA, 'fleet', 'node');
 const runKey = ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'Fleet'];
 
 assert.equal(await fleet('join', base, '--name', 'ci'), 0);
-assert.deepEqual([seen.registered, seen.enrolled, seen.os], [1, 1, 'windows']);
+assert.deepEqual([seen.registered, seen.enrolled, seen.inventories, seen.os], [1, 1, 1, 'windows']);
 assert.match(execFileSync('reg', runKey, { encoding: 'utf8' }), /fleetd-background\.exe/);
 // Protected: nothing inherited, and exactly the user, SYSTEM, Administrators.
 const acl = execFileSync('icacls', [state], { encoding: 'utf8' });
