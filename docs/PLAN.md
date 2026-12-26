@@ -395,7 +395,7 @@ Outcome: Windows 11 developer workstations join the fleet like Linux ones, agent
 
 Exit gate: on a real Windows 11 workstation, Fleet onboards the machine, reports its inventory, installs Skills Manager, rolls out the built-in `fleet` skill, runs exec, and removes the machine; an agent there uses the Registry through `fleetctl` ([#611](https://github.com/Frogbyte-io/fleet-manager/issues/611)).
 
-M12 reuses the Windows Lab guest transport (ADR 0015) and brokered access (ADR 0017), and depends on [#614](https://github.com/Frogbyte-io/fleet-manager/issues/614) and [#615](https://github.com/Frogbyte-io/fleet-manager/issues/615) for `fleetctl` on Windows. A Windows controller and macOS are not part of it. A per-user Windows `fleetd` follows separately ([#659](https://github.com/Frogbyte-io/fleet-manager/issues/659), [ADR 0022](adr/0022-windows-node.md), Proposed).
+M12 reuses the Windows Lab guest transport (ADR 0015) and brokered access (ADR 0017), and depends on [#614](https://github.com/Frogbyte-io/fleet-manager/issues/614) and [#615](https://github.com/Frogbyte-io/fleet-manager/issues/615) for `fleetctl` on Windows. A Windows controller and macOS are not part of it. A per-user Windows `fleetd` follows separately ([#659](https://github.com/Frogbyte-io/fleet-manager/issues/659), [ADR 0022](adr/0022-windows-node.md), Accepted).
 
 ### Later — scale, convenience, and additional providers
 

@@ -1,8 +1,10 @@
 # ADR 0022: Windows workstations can join with a per-user `fleetd`
 
-Status: Proposed
+Status: Accepted
 
 Proposed: 2026-12-25 (requested by the maintainer; [ADR 0021](0021-windows-workstations.md) decision 1 requires a new ADR before a Windows `fleetd`)
+
+Accepted: 2026-12-26 by maintainer review, as proposed. The maintainer also approved the npm name `@frogbyte-io/fleet` and publishing it from the release workflow.
 
 This ADR **supersedes ADR 0021 decision 1** ("a Windows `fleetd` is deferred"). The agentless route of ADR 0021 stays supported and unchanged. It applies [ADR 0003](0003-node-identity-and-local-broker.md) (node identity) and [ADR 0002](0002-api-and-protocol-split.md) (outbound node protocol) to Windows and changes neither.
 
