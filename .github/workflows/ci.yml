@@ -253,17 +253,40 @@ jobs:
           node: 'false'
           rust: 'true'
 
-      # Windows ships one binary: fleetctl (release.yml builds only it there).
-      # The controller and fleetd are Linux-only (docs/PLAN.md, supported
-      # platform baseline), so this checks the shipped fleetctl targets and
-      # every library they link, not the whole workspace; fleetctl's
-      # integration tests drive Unix tooling and run on Linux. The
+      # Windows ships fleetctl and the per-user fleetd (ADR 0022). The
+      # controller is Linux-only (docs/PLAN.md, supported platform baseline),
+      # so this checks the shipped targets and every library they link, not
+      # the whole workspace; fleetctl's integration tests drive Unix tooling
+      # and run on Linux. The
       # fleet-provider-git targets are checked too, so its non-Unix credential
       # refusal and that refusal's test keep compiling. Linux runs the
       # exhaustive checks.
       - run: cargo check -p fleetctl --lib --bins --all-features --locked
       - run: cargo check -p fleet-provider-git --all-targets --all-features --locked
       - run: cargo build -p fleetctl --bins --locked
+
+  # The Windows node (ADR 0022), on its own runner so it runs beside the
+  # checks above. fleetd's dev-dependencies include the controller, which is
+  # Linux-only, so its unit tests run there; here the real programs are
+  # driven end to end.
+  windows-node:
+    name: Windows node end to end
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    continue-on-error: true
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          node: 'true'
+          rust: 'true'
+      - run: cargo build -p fleetctl -p fleetd --bins --locked
+      - run: node packages/fleet/test/windows-e2e.mjs target/debug
+      - if: failure()
+        shell: bash
+        run: cat "$LOCALAPPDATA/fleet/node/fleetd.log" || true
 
   cargo-deny:
     name: Cargo dependency policy (Linux)
