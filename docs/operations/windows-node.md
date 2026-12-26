@@ -4,9 +4,11 @@ Joins a Windows 11 x64 machine with one command, without elevation. A
 background program connects **out** to the controller, so no SSH server,
 firewall rule or key is set up. Boundaries: [ADR 0022](../adr/0022-windows-node.md).
 
-This first slice shows the machine as connected and reports its inventory.
-Skills, exec, put and collect still need the
-[OpenSSH route](windows-workstations.md); a machine can have both.
+The machine shows as connected, reports its inventory, and takes skills:
+probe, deploy, undeploy and catalog rollouts run on the node. Library and preset
+operations, exec, put and collect still need the
+[OpenSSH route](windows-workstations.md) (library and presets: Linux only). A
+machine can have both; skills then keep using whichever endpoint you name.
 
 ## Join
 
@@ -33,6 +35,12 @@ identity. An install that was interrupted continues with the same machine.
 Each run also collects the machine's inventory; nothing refreshes it in between
 yet.
 
+The first inventory makes the controller install the pinned, checksum-verified
+Skills Manager for that user (unless `FLEET_SKILLS_MANAGER_AUTO_INSTALL` is off).
+The command waits for it, then rolls the `fleet` skill out to every coding agent
+Skills Manager finds. If that part fails, the machine stays connected and the
+command says why; run it again to retry.
+
 ## What it leaves on the machine
 
 | What | Where |
@@ -58,5 +66,9 @@ state, and revokes the node. The machine record stays until
   Control or an antivirus may have blocked one. Fleet adds no exclusions.
 - **Installed, but not connected.** The program keeps trying. Read the log, and
   check that `http://<controller>:<port>/readyz` answers from this machine.
+- **`skills-manager-cli` could not be installed.** That program is not signed
+  either; the reason names what refused it. The node keeps working without it.
+- **The node refused a command, or installs another Skills Manager release.** The
+  programs here are older or newer than the controller. Run the join again.
 - **The node was revoked.** Someone revoked it on the controller. Uninstall
   here first; joining again is a new machine.

@@ -40,6 +40,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header::SEC_WEBSOCKET_PROTOCOL};
 use axum::response::Response;
 use fleet_application::audit::AuditIntent;
+use fleet_application::machine_setup::{MachineSetup, MachineSetupPort, SetupFollowUp, SetupKind};
 use fleet_application::node::{GatewayState, NodePort, Nodes, SessionValidity};
 use fleet_application::operation::AuditPort;
 use fleet_core::{CorrelationId, ErrorCode, PublicError, RetryClass};
@@ -723,6 +724,11 @@ impl GatewayService {
             });
         }
 
+        let slot = DispatchSlot {
+            entry: entry.clone(),
+            operation_id: command.operation_id.clone(),
+        };
+
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let waiter = entry
             .pending
@@ -747,7 +753,6 @@ impl GatewayService {
                 }),
                 payload: Vec::new(),
             });
-            entry.in_flight.fetch_sub(1, Ordering::AcqRel);
             return Err(DispatchError::Duplicate {
                 operation_id: command.operation_id.clone(),
             });
@@ -760,39 +765,36 @@ impl GatewayService {
             payload: Some(wire::frame::Payload::Command(command)),
         };
         if entry.outbound.send(frame).await.is_err() {
-            entry
-                .pending
-                .lock()
-                .expect("uncontended")
-                .remove(machine_id);
-            entry.in_flight.fetch_sub(1, Ordering::AcqRel);
             return Err(DispatchError::Disconnected {
                 machine_id: machine_id.to_owned(),
             });
         }
-        match result_rx.await {
-            Ok(result) => Ok(result),
-            Err(_) => {
-                // The session loop dropped the waiter: the node is gone.
-                Err(DispatchError::Disconnected {
-                    machine_id: machine_id.to_owned(),
-                })
-            }
-        }
+        let outcome = result_rx.await;
+        drop(slot);
+        // A dropped waiter means the session loop ended: the node is gone.
+        outcome.map_err(|_| DispatchError::Disconnected {
+            machine_id: machine_id.to_owned(),
+        })
     }
+}
 
-    /// Releases one in-flight slot; called by the executor after a result
-    /// or a terminal error.
-    pub(crate) fn release(&self, machine_id: &str) {
-        if let Some(entry) = self
-            .registry
-            .sessions
+/// One claimed in-flight slot and its waiter. Dropping it gives both back to
+/// the session they were taken from, however the dispatch ends: a result, a
+/// refusal, or a caller that stopped waiting. A newer session of the same
+/// machine is never touched.
+struct DispatchSlot {
+    entry: Arc<SessionEntry>,
+    operation_id: String,
+}
+
+impl Drop for DispatchSlot {
+    fn drop(&mut self) {
+        self.entry
+            .pending
             .lock()
             .expect("uncontended")
-            .get(machine_id)
-        {
-            entry.in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
+            .remove(&self.operation_id);
+        self.entry.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -864,6 +866,7 @@ pub struct NodeCommandExecutor {
     gateway: Arc<GatewayService>,
     machines: Arc<dyn fleet_application::machine::MachinePort>,
     fallback: Arc<dyn fleet_application::worker::OperationExecutor>,
+    setup_hook: Option<Arc<dyn MachineSetupPort>>,
 }
 
 /// The default await for node results when the operation carries no
@@ -883,7 +886,89 @@ impl NodeCommandExecutor {
             gateway,
             machines,
             fallback,
+            setup_hook: None,
         }
+    }
+
+    /// Runs `hook` after the inventory of a Windows machine Fleet reaches
+    /// only through its node (ADR 0022). Such a machine has no install or
+    /// onboarding operation on the controller, so its first inventory, which
+    /// says what it is, is where Fleet can set it up.
+    #[must_use]
+    pub fn with_setup_hook(mut self, hook: Arc<dyn MachineSetupPort>) -> Self {
+        self.setup_hook = Some(hook);
+        self
+    }
+
+    /// The setup follow-up of an ingested inventory, or `None` when the
+    /// machine is set up another way. Never fails the inventory. The hook
+    /// queues only while Skills Manager was never observed on the machine
+    /// ([`SetupKind::Upgrade`]), so later inventories change nothing.
+    async fn setup_follow_up(
+        &self,
+        operation: &fleet_application::operation::Operation,
+        machine_id: &str,
+    ) -> Option<SetupFollowUp> {
+        let machine = match self.machines.get(machine_id).await {
+            Ok(machine) => machine,
+            Err(failure) => {
+                eprintln!("inventory {}: no setup follow-up: {failure}", operation.id);
+                return None;
+            }
+        };
+        let windows = machine.capabilities.iter().any(|fact| {
+            fact.namespace == "os"
+                && fact.name == "family"
+                && fact
+                    .value
+                    .as_deref()
+                    .is_some_and(|family| family.eq_ignore_ascii_case("windows"))
+        });
+        let mut node = None;
+        for endpoint in &machine.endpoints {
+            match endpoint.kind {
+                fleet_core::EndpointKind::Ssh => return None,
+                fleet_core::EndpointKind::Fleetd => node = Some(endpoint),
+            }
+        }
+        let endpoint = node.filter(|_| windows)?;
+        let Some(hook) = &self.setup_hook else {
+            return Some(SetupFollowUp::Disabled);
+        };
+        let setup = MachineSetup {
+            machine_id: machine_id.to_owned(),
+            endpoint_id: endpoint.id.clone(),
+            // A node endpoint needs no SSH authentication; the field is part
+            // of every skills payload.
+            auth: fleet_application::onboarding::OnboardAuth::Agent,
+            trigger: operation.id.clone(),
+            correlation_id: Some(
+                operation
+                    .correlation_id
+                    .clone()
+                    .unwrap_or_else(|| operation.id.clone()),
+            ),
+            kind: SetupKind::Upgrade,
+        };
+        let outcome = tokio::time::timeout(
+            crate::install::SETUP_HOOK_TIMEOUT,
+            hook.machine_set_up(
+                &fleet_auth::LanAllowAllAuthorizer,
+                fleet_auth::LAN_PRINCIPAL_ID,
+                &setup,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| SetupFollowUp::Failed {
+            reason: "the Skills Manager follow-up timed out".to_owned(),
+        });
+        if let SetupFollowUp::Failed { reason } = &outcome {
+            eprintln!(
+                "inventory {}: the setup follow-up was not queued: {reason}",
+                operation.id
+            );
+        }
+        Some(outcome.public())
     }
 
     /// The operation's dispatch deadline in Unix milliseconds.
@@ -971,7 +1056,6 @@ impl NodeCommandExecutor {
                 operation_id: operation.id.clone(),
             }),
         };
-        self.gateway.release(&payload.machine_id);
 
         match outcome {
             Ok(result) => {
@@ -1115,7 +1199,6 @@ impl NodeCommandExecutor {
                 operation_id: operation.id.clone(),
             }),
         };
-        self.gateway.release(&payload.machine_id);
 
         let result = outcome.map_err(|error| error.to_string())?;
         if wire::ResultStatus::try_from(result.status)
@@ -1165,13 +1248,16 @@ impl NodeCommandExecutor {
                     .collect()
             })
             .unwrap_or_default();
-        let result_json = serde_json::json!({
+        let mut result_json = serde_json::json!({
             "mode": mode,
             "revision": report["revision"].as_u64(),
             "facts": facts,
             "probeErrors": probe_errors,
-        })
-        .to_string();
+        });
+        if let Some(outcome) = self.setup_follow_up(operation, &payload.machine_id).await {
+            result_json["skillsManager"] = serde_json::to_value(outcome).unwrap_or_default();
+        }
+        let result_json = result_json.to_string();
         complete(
             operations,
             &operation.id,

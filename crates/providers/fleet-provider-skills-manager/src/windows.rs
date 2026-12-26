@@ -3,10 +3,13 @@
 //! Each script here is fixed Windows PowerShell 5.1 text run through the
 //! SSH provider's PowerShell bootstrap: caller values arrive as `$args` and
 //! environment variables from the metadata blob, never as PowerShell text.
-//! Every script answers in the same protocol as its Bash twin in
-//! [`crate::skills`] (the same JSON lines, the same exit codes), so the
-//! version gate, the probe normalization and every public reason are shared
-//! between Linux and Windows.
+//! Every script answers in the same protocol as its Bash twin in the
+//! controller's skills executor (the same JSON lines, the same exit codes),
+//! so the version gate, the probe normalization and every public reason are
+//! shared between Linux and Windows.
+//!
+//! The scripts live here because two programs run them: the controller over
+//! SSH, and a Windows `fleetd` on its own machine ([`crate::node`], ADR 0022).
 //!
 //! Windows rules (ADR 0021 decisions 3, 8 and 9):
 //!
@@ -43,7 +46,7 @@
 /// directory that failed the check. `PATH` is searched only when there is
 /// no rejected managed copy: a `PATH` entry naming the rejected directory
 /// would otherwise run the very file the check refused.
-const PRELUDE: &str = r##"$ErrorActionPreference = 'Stop'
+const PRELUDE: &str = r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $fleetWindows = [Environment]::OSVersion.Platform -eq 'Win32NT'
 function fleetB64([string]$text) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)) }
@@ -146,21 +149,21 @@ $fleetAgentGrammar = '^[a-z0-9][a-z0-9_-]{0,63}\z'
 $fleetNameGrammar = '^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?\z'
 $fleetRefGrammar = '^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\z'
 $fleetTokenGrammar = '^[A-Za-z0-9][A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]{0,2047}\z'
-"##;
+"#;
 
 /// The version gate: `{"present":false}` or `{"version64":"…"}`, as the
 /// Bash gate answers.
-const GATE_BODY: &str = r##"if (-not $fleetCli) { fleetOut '{"present":false}'; exit 0 }
+const GATE_BODY: &str = r#"if (-not $fleetCli) { fleetOut '{"present":false}'; exit 0 }
 [void](fleetNative $fleetCli '--version')
 $fleetVersion = ''
 if ($global:fleetStdout) { $fleetVersion = $global:fleetStdout.Split("`n")[0].Trim() }
 fleetOut ('{"version64":"' + (fleetB64 $fleetVersion) + '"}')
-"##;
+"#;
 
 /// The probe and pinned install. `FLEET_PIN_URL` and `FLEET_PIN_SHA256`
 /// carry the pin; an external skills root (`$args[0]`) is refused because
 /// the executor never sends one to Windows.
-const PROBE_BODY: &str = r##"function fleetEmitFailure([string]$why) { fleetOut ('{"installFailed":"' + $why + '"}'); exit 0 }
+const PROBE_BODY: &str = r#"function fleetEmitFailure([string]$why) { fleetOut ('{"installFailed":"' + $why + '"}'); exit 0 }
 if ($args.Count -gt 0) { fleetFail 2 'an external skills root is not supported on Windows endpoints' }
 if (-not $fleetCli -and $env:FLEET_PIN_URL -and $env:FLEET_PIN_SHA256) {
   $fleetUrl = $env:FLEET_PIN_URL
@@ -230,11 +233,11 @@ if ($fleetAgents[0] -eq 2 -or $fleetSkills[0] -eq 2 -or $fleetPresets[0] -eq 2 -
 function fleetDoc($pair) { if ($pair[1]) { return (fleetB64 $pair[1]) }; return (fleetB64 '[]') }
 function fleetFailed($pair) { if ($pair[0] -eq 0) { return 'false' }; return 'true' }
 fleetOut ('{"present":true,"version64":"' + $fleetVersion64 + '","agents64":"' + (fleetDoc $fleetAgents) + '","skills64":"' + (fleetDoc $fleetSkills) + '","presets64":"' + (fleetDoc $fleetPresets) + '","checks64":"' + (fleetDoc $fleetChecks) + '","agentsFailed":' + (fleetFailed $fleetAgents) + ',"skillsFailed":' + (fleetFailed $fleetSkills) + ',"presetsFailed":' + (fleetFailed $fleetPresets) + ',"updateCheckFailed":' + (fleetFailed $fleetChecks) + '}')
-"##;
+"#;
 
 /// Deploy or undeploy: `$args[0]` is the skill reference, the rest are
 /// agent ids; the CLI's stdout and stderr are passed through.
-const MUTATION_BODY: &str = r##"if (-not $fleetCli) { fleetFail 3 'skills-manager-cli is not installed' }
+const MUTATION_BODY: &str = r"if (-not $fleetCli) { fleetFail 3 'skills-manager-cli is not installed' }
 if ($env:FLEET_SKILLS_ROOT) { fleetFail 2 'an external skills root is not supported on Windows endpoints' }
 if ($args.Count -lt 1 -or [string]$args[0] -cnotmatch $fleetRefGrammar) { fleetFail 2 'invalid skill reference' }
 $fleetCmd = @('--json', 'skills', '__VERB__', [string]$args[0])
@@ -246,14 +249,14 @@ __DRY__$fleetCode = fleetNative $fleetCli @fleetCmd
 if ($global:fleetStdout) { fleetOut $global:fleetStdout }
 if ($global:fleetStderr) { [Console]::Error.WriteLine($global:fleetStderr) }
 fleetExit $fleetCode
-"##;
+";
 
 /// The inline catalog rollout: `$args` are the name, the content digest,
 /// the file count, then (path, base64, sha256) per file, then the agent
 /// count and the agents. Stages under `%LOCALAPPDATA%\fleet\skills\<name>`,
 /// keeps a backup of the previous staging until the CLI has installed,
 /// deployed and verified the new one, and restores it on any failure.
-const CATALOG_ROLLOUT_BODY: &str = r##"$fleetName = [string]$args[0]
+const CATALOG_ROLLOUT_BODY: &str = r#"$fleetName = [string]$args[0]
 $fleetDigest = [string]$args[1]
 $fleetCount = [string]$args[2]
 if ($fleetName -cnotmatch $fleetNameGrammar) { fleetFail 2 'invalid skill name' }
@@ -356,13 +359,13 @@ try {
 }
 try { if ([IO.Directory]::Exists($fleetBackup)) { [IO.Directory]::Delete($fleetBackup, $true) } } catch { }
 fleetOut ('{"versionDigest":"' + $fleetDigest + '","verified":true}')
-"##;
+"#;
 
 /// The referenced catalog rollout: `$args` are the name, the install
 /// reference, `true`/`false` for a Git source, the agent count and the
 /// agents. Prints the CLI's `skills show` record last, which the executor
 /// verifies against the pinned revision.
-const REFERENCED_ROLLOUT_BODY: &str = r##"$fleetName = [string]$args[0]
+const REFERENCED_ROLLOUT_BODY: &str = r"$fleetName = [string]$args[0]
 $fleetReference = [string]$args[1]
 $fleetGit = [string]$args[2]
 $fleetAgentCount = [string]$args[3]
@@ -408,7 +411,7 @@ if ($fleetCode -ne 0) { fleetFail $fleetCode $global:fleetStderr }
 $fleetShow = $global:fleetStdout
 fleetSilent 'skills' 'status' $fleetName
 fleetOut $fleetShow
-"##;
+";
 
 fn script(body: &str) -> String {
     format!("{PRELUDE}{body}")
@@ -416,21 +419,21 @@ fn script(body: &str) -> String {
 
 /// The Windows version gate.
 #[must_use]
-pub(crate) fn gate_script() -> String {
+pub fn gate_script() -> String {
     script(GATE_BODY)
 }
 
 /// The Windows probe and pinned install.
 #[must_use]
-pub(crate) fn probe_script() -> String {
-    script(&PROBE_BODY.replace("__TESTED__", crate::skills::TESTED_CLI_VERSION))
+pub fn probe_script() -> String {
+    script(&PROBE_BODY.replace("__TESTED__", crate::PINNED_CLI_VERSION))
 }
 
 /// The Windows deploy (`verb` = `deploy`) or undeploy (`undeploy`). The
 /// v1.40.0 CLI takes each agent as `--agent <id>` and has no `--yes` on
 /// either verb.
 #[must_use]
-pub(crate) fn mutation_script(verb: &str, dry_run: bool) -> String {
+pub fn mutation_script(verb: &str, dry_run: bool) -> String {
     let verb = if verb == "undeploy" {
         "undeploy"
     } else {
@@ -450,13 +453,13 @@ pub(crate) fn mutation_script(verb: &str, dry_run: bool) -> String {
 
 /// The Windows inline catalog rollout.
 #[must_use]
-pub(crate) fn catalog_rollout_script() -> String {
+pub fn catalog_rollout_script() -> String {
     script(CATALOG_ROLLOUT_BODY)
 }
 
 /// The Windows referenced catalog rollout.
 #[must_use]
-pub(crate) fn referenced_rollout_script() -> String {
+pub fn referenced_rollout_script() -> String {
     script(REFERENCED_ROLLOUT_BODY)
 }
 
@@ -545,7 +548,8 @@ pub fn refusal(what: &str, value: &str, accepts: fn(&str) -> bool) -> Option<Str
     })
 }
 
-#[cfg(test)]
+// The fake CLI is a Bash script, so the fixtures need Unix.
+#[cfg(all(test, unix))]
 mod tests {
     //! Fixture tests: each script runs through the real PowerShell bootstrap
     //! (the command string and stdin framing a Windows login receives) under
@@ -594,8 +598,11 @@ mod tests {
         use sha2::Digest as _;
         sha2::Sha256::digest(bytes)
             .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+            .fold(String::new(), |mut text, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{byte:02x}");
+                text
+            })
     }
 
     /// A fake CLI answering the documented v1.40.0 shapes, logging each
@@ -773,7 +780,7 @@ esac
     }
 
     #[test]
-    fn the_probe_answers_the_bash_protocol_and_normalizes() {
+    fn the_probe_answers_the_bash_protocol() {
         let Some(pwsh) = pwsh() else { return };
         let guest = Guest::new();
         guest.install_fake();
@@ -790,20 +797,15 @@ esac
         ] {
             assert_eq!(line[flag], false, "{flag}");
         }
-        // The same normalization as Linux.
-        let snapshot = crate::skills::normalize_probe("m-1", &line).unwrap();
-        assert!(matches!(
-            snapshot.availability,
-            fleet_application::skills::SkillsAvailability::Available
-        ));
-        assert_eq!(snapshot.cli_version.as_deref(), Some("1.40.0"));
-        assert_eq!(snapshot.data["skills"][0]["id"], "hello");
-        assert_eq!(snapshot.data["skills"][0]["deployedTo"][0], "claude_code");
-        assert_eq!(
-            snapshot.data["skills"][0]["updateStatus"],
-            "update_available"
-        );
-        assert_eq!(snapshot.data["agents"][0]["id"], "claude_code");
+        // The fields the controller normalizes, exactly as the CLI
+        // printed them.
+        let decoded = |key: &str| -> serde_json::Value {
+            serde_json::from_str(&unb64(line[key].as_str().unwrap())).unwrap()
+        };
+        assert_eq!(decoded("skills64")[0]["id"], "hello");
+        assert_eq!(decoded("skills64")[0]["deployed_to"][0], "claude_code");
+        assert_eq!(decoded("checks64")[0]["update_status"], "update_available");
+        assert!(decoded("agents64").is_array());
         // The probe only ever calls the CLI; every call is `--json` or
         // `--version`.
         let calls = guest.calls();
@@ -874,13 +876,11 @@ esac
     }
 
     fn no_staging_left(guest: &Guest) -> bool {
-        std::fs::read_dir(guest.path("local/fleet/bin"))
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .all(|entry| !entry.file_name().to_string_lossy().contains("fleet-tmp"))
-            })
-            .unwrap_or(true)
+        std::fs::read_dir(guest.path("local/fleet/bin")).map_or(true, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains("fleet-tmp"))
+        })
     }
 
     #[test]
@@ -1347,6 +1347,7 @@ esac
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_referenced_rollout_installs_rebinds_or_refuses_and_prints_the_record() {
         let Some(pwsh) = pwsh() else { return };
         let reference = "https://github.com/example/skills/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/release-notes";

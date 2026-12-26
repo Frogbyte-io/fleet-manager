@@ -8,14 +8,27 @@ publish.workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
+base64 = "0.22.1"
 fleet-application = { path = "../../fleet-application" }
 fleet-core = { path = "../../fleet-core" }
+fleet-provider-ssh = { path = "../fleet-provider-ssh" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# The system directory from the OS, not from the caller's SystemRoot.
+known-folders = "1.4.2"
+# A kill-on-close job object ends everything an action started.
+win32job = "2.1.0"
 
 [lints]
 workspace = true
 
 
 [dev-dependencies]
+sha2 = "0.10"
+tempfile = "3.27.0"
 tokio = { version = "1", features = ["rt", "macros"] }

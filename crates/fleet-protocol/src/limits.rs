@@ -7,10 +7,15 @@ use crate::wire;
 pub const MAX_FRAME_BYTES: u32 = 1 << 20;
 
 /// Maximum size of a command's kind-specific payload, in bytes.
-pub const MAX_COMMAND_PAYLOAD_BYTES: u32 = 256 * 1024;
+///
+/// A `node.skills` rollout carries a whole authored skill, so this is most of
+/// a frame; the rest is headroom for the envelope.
+pub const MAX_COMMAND_PAYLOAD_BYTES: u32 = 896 * 1024;
 
 /// Maximum size of a terminal result's kind-specific payload, in bytes.
-pub const MAX_RESULT_PAYLOAD_BYTES: u32 = 256 * 1024;
+///
+/// A `node.skills` probe answers with the machine's whole skill inventory.
+pub const MAX_RESULT_PAYLOAD_BYTES: u32 = 896 * 1024;
 
 /// Maximum number of commands the controller may have outstanding on one node.
 pub const MAX_IN_FLIGHT_COMMANDS: u32 = 32;

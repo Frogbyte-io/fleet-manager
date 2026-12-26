@@ -615,14 +615,20 @@ fn run_serve(mut config: fleet_config::ControllerConfig) -> ExitCode {
                     std::sync::Arc::new(fleet_storage_sqlite::MachineRepository::new(
                         store.pool().clone(),
                     ));
+                let skills = fleet_controller::skills::SkillsExecutor::new(
+                    machines,
+                    config.data_dir.join("ssh"),
+                    limiter.clone(),
+                );
+                // A Windows node runs the skills kinds itself (ADR 0022).
+                let skills = match &services {
+                    Some(services) => skills.with_gateway(services.gateway.clone()),
+                    None => skills,
+                };
                 std::sync::Arc::new(fleet_controller::skills::SkillsDispatch::new(
                     with_frogenv.clone(),
                     std::sync::Arc::new(
-                        fleet_controller::skills::SkillsExecutor::new(
-                            machines,
-                            config.data_dir.join("ssh"),
-                            limiter.clone(),
-                        )
+                        skills
                         .with_snapshot_port(std::sync::Arc::new(
                             fleet_storage_sqlite::SkillsRepository::new(store.pool().clone()),
                         ))
@@ -1471,13 +1477,15 @@ fn run_serve(mut config: fleet_config::ControllerConfig) -> ExitCode {
                         std::sync::Arc::new(fleet_storage_sqlite::MachineRepository::new(
                             store.pool().clone(),
                         ));
-                    let executor: std::sync::Arc<dyn fleet_application::worker::OperationExecutor> =
-                        std::sync::Arc::new(fleet_controller::gateway::NodeCommandExecutor::new(
-                            services.gateway.clone(),
-                            node_machines,
-                            with_lab.clone(),
-                        ));
-                    executor
+                    let node = fleet_controller::gateway::NodeCommandExecutor::new(
+                        services.gateway.clone(),
+                        node_machines,
+                        with_lab.clone(),
+                    );
+                    std::sync::Arc::new(match &skills_setup {
+                        Some(hook) => node.with_setup_hook(hook.clone()),
+                        None => node,
+                    })
                 }
                 None => with_lab.clone(),
             }

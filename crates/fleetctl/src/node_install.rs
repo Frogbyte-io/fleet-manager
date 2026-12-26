@@ -9,7 +9,9 @@
 //!    this state directory already belongs to;
 //! 3. has `fleetd` enroll with a single-use token passed on standard input;
 //! 4. adds the logon entry under `HKCU`, starts the background program, and
-//!    waits until the controller reports the machine connected.
+//!    waits until the controller reports the machine connected;
+//! 5. has the controller collect the inventory, waits for the Skills Manager
+//!    install that queues, and rolls the `fleet` skill out to the agents.
 //!
 //! The machine id is recorded before the enrollment, so an install that was
 //! interrupted continues with the same machine. Everything the steps need
@@ -30,6 +32,8 @@ pub const AUTOSTART_NAME: &str = "Fleet";
 const PENDING_FILE: &str = "pending-machine-id";
 /// The default bound on the wait for the first connection.
 const DEFAULT_WAIT_SECONDS: u64 = 60;
+/// The bound on each wait for a skills operation: it includes a download.
+const SKILLS_WAIT_SECONDS: u64 = 360;
 
 /// The `node` commands.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -401,12 +405,13 @@ pub fn install(
     let connected = status == "connected";
     // The controller asks a node for its inventory only when told to. The
     // node is installed either way, so a failure here is only reported.
-    let problem = if connected {
-        collect_inventory(api, &machine_id, deadline)
-            .err()
-            .map(|cause| format!("no inventory yet: {cause}"))
+    let (skills_manager, problem) = if connected {
+        match collect_inventory(api, &machine_id, deadline) {
+            Ok(follow_up) => (follow_up, None),
+            Err(cause) => (Value::Null, Some(format!("no inventory yet: {cause}"))),
+        }
     } else {
-        None
+        (Value::Null, None)
     };
     Ok(json!({
         "action": "install",
@@ -416,6 +421,7 @@ pub fn install(
         "machineStatus": status,
         "connected": connected,
         "inventory": connected && problem.is_none(),
+        "skillsManager": { "followUp": skills_manager },
         "problem": problem,
         "binDir": bin,
         "logFile": state_dir.join("fleetd.log"),
@@ -423,7 +429,14 @@ pub fn install(
 }
 
 /// Has the controller collect the node's inventory, and waits for the result.
-fn collect_inventory(api: &dyn NodeApi, machine_id: &str, deadline: Instant) -> Result<(), String> {
+/// Answers what the controller did about Skills Manager; null when it is not
+/// this command's to set up (the machine also has an SSH endpoint, or the
+/// controller is older than node skills).
+fn collect_inventory(
+    api: &dyn NodeApi,
+    machine_id: &str,
+    deadline: Instant,
+) -> Result<Value, String> {
     let operation = api
         .post(
             "/api/v1/operations",
@@ -442,7 +455,13 @@ fn collect_inventory(api: &dyn NodeApi, machine_id: &str, deadline: Instant) -> 
             .map_err(|cause| cause.message)?
             .unwrap_or_default();
         match operation["state"].as_str().unwrap_or("unknown") {
-            "succeeded" => return Ok(()),
+            "succeeded" => {
+                return Ok(operation["resultJson"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .map(|mut result| result["skillsManager"].take())
+                    .unwrap_or_default());
+            }
             "pending" | "running" if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -516,6 +535,43 @@ pub fn uninstall(host: &dyn NodeHost, api: &dyn NodeApi) -> Result<Value, CliErr
     }))
 }
 
+/// Waits for Skills Manager and rolls the `fleet` skill out, over the node
+/// endpoint this install made. The node is installed either way, so a
+/// failure is part of the summary.
+fn set_up_skills(api: &HttpApi<'_>, summary: &mut Value) -> Result<(), CliError> {
+    let follow_up = summary["skillsManager"]["followUp"].clone();
+    let Some(machine_id) = summary["machineId"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    if follow_up.is_null() {
+        return Ok(());
+    }
+    let machine = api
+        .get(&format!("/api/v1/machines/{machine_id}"))?
+        .unwrap_or_default();
+    let endpoint_id = machine["endpoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|endpoint| endpoint["kind"] == "fleetd")
+        .and_then(|endpoint| endpoint["id"].as_str())
+        .ok_or_else(|| error("the controller shows no node endpoint for this machine"))?;
+    let (manager, skills, _) = crate::machine_join::deploy_skills(
+        &api.client,
+        api.invocation,
+        &crate::machine_join::SkillsTarget {
+            machine_id: &machine_id,
+            endpoint_id,
+            follow_up: &follow_up,
+            agents: &[],
+            timeout: SKILLS_WAIT_SECONDS,
+        },
+    );
+    summary["skillsManager"] = manager;
+    summary["skills"] = skills;
+    Ok(())
+}
+
 struct HttpApi<'a> {
     client: reqwest::blocking::Client,
     invocation: &'a Invocation,
@@ -548,7 +604,7 @@ pub(crate) fn run(invocation: &Invocation, action: &NodeAction) -> Result<(Strin
         client: crate::http_client()?,
         invocation,
     };
-    let summary = match action {
+    let mut summary = match action {
         NodeAction::Install {
             name,
             tags,
@@ -564,6 +620,9 @@ pub(crate) fn run(invocation: &Invocation, action: &NodeAction) -> Result<(Strin
         NodeAction::Status => status(&host, &api)?,
         NodeAction::Uninstall => uninstall(&host, &api)?,
     };
+    if let Err(cause) = set_up_skills(&api, &mut summary) {
+        summary["skills"] = json!({ "status": "failed", "reason": cause.message });
+    }
     let healthy = match action {
         NodeAction::Uninstall => summary["problem"].is_null(),
         _ => summary["connected"] == true,
@@ -583,9 +642,25 @@ pub fn render(summary: &Value) -> String {
         .as_str()
         .map(|problem| format!("\n  problem: {problem}"))
         .unwrap_or_default();
+    let skills = match summary["skills"]["status"].as_str() {
+        None => String::new(),
+        Some("deployed") => {
+            let agents: Vec<&str> = summary["skills"]["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            format!("\n  fleet skill deployed to {}", agents.join(", "))
+        }
+        Some(status) => format!(
+            "\n  fleet skill {status}: {}\n  the machine stays connected; run the same command again to retry",
+            summary["skills"]["reason"].as_str().unwrap_or("-")
+        ),
+    };
     match summary["action"].as_str() {
         Some("install") if summary["connected"] == true => format!(
-            "connected: this machine is {} on {}\n  it reconnects by itself and starts at logon{problem}",
+            "connected: this machine is {} on {}\n  it reconnects by itself and starts at logon{skills}{problem}",
             text("machineId"),
             text("controller")
         ),

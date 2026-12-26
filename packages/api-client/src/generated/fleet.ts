@@ -855,7 +855,7 @@ export interface CatalogRolloutRequest {
   agents: string[];
   /** SSH authentication mode. */
   auth: SkillsAuthDto;
-  /** SSH endpoint id. */
+  /** The endpoint id: SSH, or a Windows node. */
   endpointId: string;
   /** Target machine id. */
   machineId: string;
@@ -11320,7 +11320,7 @@ export interface StartSkillsOperationRequest {
   direction?: null | SkillsDirectionDto;
   /** Preserve a dry run: never upgraded to a real mutation. */
   dryRun?: boolean;
-  /** The SSH endpoint id to act through. */
+  /** The endpoint id to act through: SSH, or a Windows node. */
   endpointId: string;
   /** Re-point a source even when the current source differs. */
   force?: boolean;
