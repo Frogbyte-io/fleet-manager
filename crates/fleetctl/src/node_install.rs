@@ -398,16 +398,57 @@ pub fn install(
         }
         std::thread::sleep(Duration::from_millis(500));
     };
+    let connected = status == "connected";
+    // The controller asks a node for its inventory only when told to. The
+    // node is installed either way, so a failure here is only reported.
+    let problem = if connected {
+        collect_inventory(api, &machine_id, deadline)
+            .err()
+            .map(|cause| format!("no inventory yet: {cause}"))
+    } else {
+        None
+    };
     Ok(json!({
         "action": "install",
         "machineId": machine_id,
         "resumed": resumed,
         "controller": controller,
         "machineStatus": status,
-        "connected": status == "connected",
+        "connected": connected,
+        "inventory": connected && problem.is_none(),
+        "problem": problem,
         "binDir": bin,
         "logFile": state_dir.join("fleetd.log"),
     }))
+}
+
+/// Has the controller collect the node's inventory, and waits for the result.
+fn collect_inventory(api: &dyn NodeApi, machine_id: &str, deadline: Instant) -> Result<(), String> {
+    let operation = api
+        .post(
+            "/api/v1/operations",
+            &json!({
+                "kind": "node.inventory",
+                "payloadJson": json!({ "machineId": machine_id }).to_string(),
+            }),
+        )
+        .map_err(|cause| cause.message)?;
+    let id = operation["id"]
+        .as_str()
+        .ok_or("the controller returned no operation")?;
+    loop {
+        let operation = api
+            .get(&format!("/api/v1/operations/{id}"))
+            .map_err(|cause| cause.message)?
+            .unwrap_or_default();
+        match operation["state"].as_str().unwrap_or("unknown") {
+            "succeeded" => return Ok(()),
+            "pending" | "running" if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            state => return Err(format!("operation {id} is {state}")),
+        }
+    }
 }
 
 /// Reports the node: what runs here, and what the controller sees.
@@ -544,7 +585,7 @@ pub fn render(summary: &Value) -> String {
         .unwrap_or_default();
     match summary["action"].as_str() {
         Some("install") if summary["connected"] == true => format!(
-            "connected: this machine is {} on {}\n  it reconnects by itself and starts at logon",
+            "connected: this machine is {} on {}\n  it reconnects by itself and starts at logon{problem}",
             text("machineId"),
             text("controller")
         ),

@@ -30,6 +30,8 @@ The package is not on npm yet. Until it is, download
 `--name` sets the machine name (the hostname by default) and `--tag` adds a
 tag. Running the command again updates the programs and keeps the machine's
 identity. An install that was interrupted continues with the same machine.
+Each run also collects the machine's inventory; nothing refreshes it in between
+yet.
 
 ## What it leaves on the machine
 
