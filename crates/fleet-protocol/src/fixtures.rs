@@ -11,7 +11,7 @@
 //! to be checked against.
 
 use crate::{
-    limits::{HEARTBEAT_INTERVAL_MILLIS, session_limits},
+    limits::HEARTBEAT_INTERVAL_MILLIS,
     version::{PROTOCOL_V1, SUPPORTED_PROTOCOL_VERSIONS},
     wire::{self, CancellationPolicy, FaultCode, ResultStatus, frame::Payload},
 };
@@ -145,7 +145,14 @@ pub fn welcome() -> wire::Frame {
             inventory_schema_version: 1,
             session_id: "01900a3c-f9ba-76cb-a448-a5b9f7c8e4ba".to_owned(),
             enabled_feature_flags: vec!["exec".to_owned(), "inventory".to_owned()],
-            limits: Some(session_limits()),
+            // Sample values, not today's defaults: a controller may advertise
+            // other limits, and that must not change the frozen encoding.
+            limits: Some(wire::Limits {
+                max_frame_bytes: 1 << 20,
+                max_command_payload_bytes: 256 * 1024,
+                max_result_payload_bytes: 256 * 1024,
+                max_in_flight_commands: 32,
+            }),
             heartbeat_interval_millis: HEARTBEAT_INTERVAL_MILLIS,
         }),
     )
