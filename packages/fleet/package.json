@@ -1,5 +1,5 @@
 {
-  "name": "@frogbyte-io/fleet",
+  "name": "@frogbyte/fleet",
   "version": "0.0.0",
   "private": true,
   "description": "Join a Windows machine to your Fleet controller.",
@@ -12,6 +12,7 @@
   "type": "module",
   "bin": { "fleet": "bin/fleet.mjs" },
   "files": ["bin", "lib", "release.json"],
+  "publishConfig": { "access": "public" },
   "engines": { "node": ">=20" },
   "scripts": {
     "test": "node --test test/fleet.test.mjs"

@@ -64,6 +64,12 @@ test('the release publish job gets the provenance scopes and nothing more', () =
   assert.doesNotMatch(stderr, /release\.yml: grants attestations: write on job publish/);
 });
 
+test('the release npm job gets the OIDC scope and nothing more', () => {
+  const { stderr } = run(fixture('workflows-violating'));
+  assert.match(stderr, /release\.yml: grants attestations: write on job npm/);
+  assert.doesNotMatch(stderr, /release\.yml: grants id-token: write on job npm/);
+});
+
 test('the pull_request_target trigger fails', () => {
   assert.match(run(fixture('workflows-violating')).stderr, /pull_request_target/);
 });
