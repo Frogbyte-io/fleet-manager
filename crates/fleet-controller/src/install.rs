@@ -75,7 +75,7 @@ pub const INVENTORY_VERIFY_MILLIS: i64 = 120_000;
 
 /// The bound on the machine-setup follow-up (#600). It runs before the
 /// install records its success, so a stuck store cannot hold the install.
-pub const SETUP_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SETUP_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The bounded payload for the inventory command's result.
 pub const INVENTORY_RESULT_BYTES: u32 = 64 * 1024;
@@ -649,7 +649,6 @@ impl InstallExecutor {
             dispatch,
         )
         .await;
-        self.gateway.release(machine_id);
         let result = match outcome {
             Ok(outcome) => {
                 outcome.map_err(|error| format!("the inventory command failed: {error}"))?

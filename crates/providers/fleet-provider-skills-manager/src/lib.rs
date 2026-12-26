@@ -14,6 +14,9 @@
 //! passes through [`redact`] before it becomes an observation.
 #![warn(missing_docs)]
 
+pub mod node;
+pub mod windows;
+
 use std::fmt;
 use std::time::Duration;
 

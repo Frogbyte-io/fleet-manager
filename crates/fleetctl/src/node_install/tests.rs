@@ -92,9 +92,11 @@ impl NodeApi for FakeApi {
         }
         if path == "/api/v1/operations/op-1" {
             let failed = self.inventory_fails.get();
-            return Ok(Some(
-                json!({ "state": if failed { "failed" } else { "succeeded" } }),
-            ));
+            let result = json!({ "facts": 16, "skillsManager": { "status": "queued" } });
+            return Ok(Some(json!({
+                "state": if failed { "failed" } else { "succeeded" },
+                "resultJson": result.to_string(),
+            })));
         }
         if !self.exists.get() {
             return Ok(None);
@@ -149,6 +151,7 @@ fn an_install_registers_enrolls_starts_and_reports_connected() {
         ]
     );
     assert_eq!(summary["inventory"], true, "{summary}");
+    assert_eq!(summary["skillsManager"]["followUp"]["status"], "queued");
     assert!(host.running.get());
     assert!(host.autostart().unwrap().ends_with("fleetd-background.exe"));
     assert_eq!(
@@ -292,4 +295,17 @@ fn the_commands_parse_and_refuse_what_they_do_not_know() {
     ] {
         assert!(parse(bad, &mut output).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn the_summary_says_what_happened_to_the_fleet_skill() {
+    let (host, api) = (FakeHost::new(), FakeApi::default());
+    let mut summary = run_install(&host, &api).unwrap();
+    assert!(!render(&summary).contains("fleet skill"));
+    summary["skills"] = json!({ "status": "deployed", "agents": ["codex", "claude_code"] });
+    assert!(render(&summary).contains("fleet skill deployed to codex, claude_code"));
+    summary["skills"] = json!({ "status": "failed", "reason": "blocked" });
+    let text = render(&summary);
+    assert!(text.contains("fleet skill failed: blocked"), "{text}");
+    assert!(text.starts_with("connected:"), "{text}");
 }

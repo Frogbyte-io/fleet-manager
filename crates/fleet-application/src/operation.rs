@@ -1851,7 +1851,9 @@ impl Operations {
                         detail: "catalog rollout target validation is unavailable".to_owned(),
                     },
                 )?;
-                let endpoint_kind = targets
+                // Either endpoint kind can take a rollout; the executor
+                // refuses a node that is not Windows (ADR 0022).
+                targets
                     .endpoint_kind(&rollout.machine_id, &rollout.endpoint_id)
                     .await
                     .map_err(|failure| match failure {
@@ -1867,11 +1869,6 @@ impl Operations {
                             rollout.endpoint_id, rollout.machine_id
                         ),
                     })?;
-                if endpoint_kind != fleet_core::EndpointKind::Ssh {
-                    return Err(OperationUseCaseError::Invalid {
-                        detail: "catalog rollout requires an SSH endpoint".to_owned(),
-                    });
-                }
             }
         } else if new.kind == "lab.exec" {
             // Authorized by `create_lab_exec` against its lease.
@@ -3033,7 +3030,7 @@ mod catalog_rollout_authorization_tests {
     }
 
     #[tokio::test]
-    async fn catalog_rollout_rejects_non_ssh_endpoint_before_creation() {
+    async fn catalog_rollout_accepts_a_node_endpoint() {
         let port = Arc::new(RecordingPort::default());
         let operations = Operations::new_with_catalog_rollout_targets(
             port.clone(),
@@ -3054,11 +3051,8 @@ mod catalog_rollout_authorization_tests {
                 })),
             )
             .await;
-        assert!(matches!(
-            result,
-            Err(super::OperationUseCaseError::Invalid { .. })
-        ));
-        assert!(port.0.lock().unwrap().is_empty());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(port.0.lock().unwrap().len(), 1);
     }
 
     #[derive(Debug)]

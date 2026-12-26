@@ -239,6 +239,12 @@ impl Harness {
     /// id and the stored credential.
     async fn enroll_node(&self, name: &str, keys: &NodeKeys) -> (String, String) {
         let machine_id = self.register_machine(name).await;
+        let credential = self.enroll_machine(&machine_id, keys).await;
+        (machine_id, credential)
+    }
+
+    /// Enrolls a node for a registered machine; answers its credential.
+    async fn enroll_machine(&self, machine_id: &str, keys: &NodeKeys) -> String {
         let (status, body) = self
             .post_json(
                 &format!("/api/v1/machines/{machine_id}/node/enrollments"),
@@ -260,10 +266,7 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        (
-            machine_id,
-            body["data"]["credential"].as_str().unwrap().to_owned(),
-        )
+        body["data"]["credential"].as_str().unwrap().to_owned()
     }
 
     /// Proves possession and returns the short-lived session token.
@@ -1115,10 +1118,13 @@ async fn the_in_flight_bound_refuses_a_dispatch_beyond_flow_control() {
         }
         other => panic!("the 33rd dispatch must hit the bound, not {other:?}"),
     }
-    // Release the slots.
+    // Every caller stopped waiting, which gives each slot and waiter back.
     for task in pending {
         let _ = task.await;
     }
+    let entry = harness.gateway.session_of(&machine_id).await.unwrap();
+    assert_eq!(entry.in_flight.load(Ordering::Acquire), 0);
+    assert!(entry.pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1398,4 +1404,369 @@ async fn a_node_only_machine_registers_enrolls_and_connects() {
         .unwrap();
     let enrolled = fleetd::state::NodeState::open(state_dir.path()).unwrap();
     assert_eq!(enrolled.machine_id(), Some(machine_id.as_str()));
+}
+
+/// What a simulated Windows node answers one command with: the status, the
+/// payload and the fault message.
+type Answer = (wire::ResultStatus, Value, &'static str);
+
+/// A node-only machine whose simulated Windows node answers every command
+/// with `answer` and keeps what it was sent.
+struct WindowsNode {
+    machine_id: String,
+    endpoint_id: String,
+    seen: Arc<std::sync::Mutex<Vec<wire::Command>>>,
+}
+
+async fn windows_node(
+    harness: &Harness,
+    answer: impl Fn(&wire::Command) -> Answer + Send + 'static,
+) -> WindowsNode {
+    let (status, body) = harness
+        .post_json("/api/v1/machines/node", json!({ "name": "laptop" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let machine_id = body["data"]["id"].as_str().unwrap().to_owned();
+    let endpoint_id = body["data"]["endpoints"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let keys = NodeKeys::generate();
+    let credential = harness.enroll_machine(&machine_id, &keys).await;
+    let session = harness.prove_session(&credential, &keys).await;
+    let (stream, _) = connect_node(harness, &session).await.unwrap();
+    let (mut sink, mut source) = stream.split();
+    send_frame(&mut sink, hello_frame(&machine_id, 1, 1)).await;
+    receive_frame(&mut source).await.expect("a Welcome");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Some(frame) = receive_frame(&mut source).await {
+            let Some(wire::frame::Payload::Command(command)) = frame.payload else {
+                continue;
+            };
+            let (status, payload, fault) = answer(&command);
+            let result = wire::CommandResult {
+                operation_id: command.operation_id.clone(),
+                status: status as i32,
+                exit_code: 0,
+                output_truncated: false,
+                duration_millis: 1,
+                stopped: true,
+                fault: (!fault.is_empty()).then(|| wire::Fault {
+                    code: wire::FaultCode::SessionRejected as i32,
+                    message: fault.to_owned(),
+                    retry: wire::FaultRetry::Never as i32,
+                    supported_protocol_versions: None,
+                }),
+                payload: payload.to_string().into_bytes(),
+            };
+            log.lock().unwrap().push(command);
+            send_frame(
+                &mut sink,
+                wire::Frame {
+                    message_id: uuid::Uuid::now_v7().to_string(),
+                    correlation_id: String::new(),
+                    sent_at_unix_millis: fleet_core::SystemClock::now_unix_millis(),
+                    payload: Some(wire::frame::Payload::CommandResult(result)),
+                },
+            )
+            .await;
+        }
+    });
+    WindowsNode {
+        machine_id,
+        endpoint_id,
+        seen,
+    }
+}
+
+/// A finished script's answer, as `fleetd` reports it.
+fn script_answer(exit_code: i32, stdout: &Value, stderr: &str) -> Answer {
+    (
+        wire::ResultStatus::Succeeded,
+        json!({
+            "exitCode": exit_code, "stdout": format!("{stdout}\n"), "stderr": stderr,
+            "truncatedStdout": false, "truncatedStderr": false, "killedByDeadline": false,
+        }),
+        "",
+    )
+}
+
+/// What a Windows machine with Skills Manager and one agent answers.
+fn healthy_windows(command: &wire::Command) -> Answer {
+    use base64::Engine as _;
+    let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    if command.kind == "node.inventory" {
+        let now = fleet_core::SystemClock::now_unix_millis();
+        let fact = |name: &str, value: &str| json!({"namespace": "os", "name": name, "value": value, "status": "known", "observedAt": now, "source": "fleetd/test"});
+        return (
+            wire::ResultStatus::Succeeded,
+            json!({
+                "schemaVersion": 1, "revision": 1, "mode": "full", "probeErrors": [],
+                "facts": [fact("family", "windows"), fact("arch", "x86_64")],
+            }),
+            "",
+        );
+    }
+    let action: Value = serde_json::from_slice(&command.payload).unwrap();
+    match action["action"].as_str().unwrap() {
+        "version-gate" => script_answer(0, &json!({ "version64": b64("1.40.0") }), ""),
+        "probe" => script_answer(
+            0,
+            &json!({
+                "present": true,
+                "version64": b64("skills-manager-cli 1.40.0"),
+                "agents64": b64(r#"[{"id":"codex","name":"Codex","installed":true,"enabled":true}]"#),
+                "skills64": b64("[]"), "presets64": b64("[]"), "checks64": b64("[]"),
+            }),
+            "",
+        ),
+        _ => script_answer(0, &json!({ "ok": true }), ""),
+    }
+}
+
+/// The production composition for a node-only machine: node commands with
+/// the setup follow-up, and the skills kinds with the gateway.
+fn skills_chain(harness: &Harness) -> fleet_controller::gateway::NodeCommandExecutor {
+    use fleet_controller::skills::{SkillsDispatch, SkillsExecutor};
+    let machines = || {
+        Arc::new(fleet_storage_sqlite::MachineRepository::new(
+            harness.pool.clone(),
+        ))
+    };
+    let snapshots = Arc::new(fleet_storage_sqlite::SkillsRepository::new(
+        harness.pool.clone(),
+    ));
+    let skills = SkillsExecutor::new(
+        machines(),
+        harness._store_dir.path().join("ssh"),
+        fleet_provider_ssh::ExecutionLimiter::new(1),
+    )
+    .with_snapshot_port(snapshots.clone())
+    .with_gateway(harness.gateway.clone());
+    fleet_controller::gateway::NodeCommandExecutor::new(
+        harness.gateway.clone(),
+        machines(),
+        Arc::new(SkillsDispatch::new(
+            Arc::new(fleet_application::worker::NoopExecutor),
+            Arc::new(skills),
+        )),
+    )
+    .with_setup_hook(Arc::new(
+        fleet_controller::skills_setup::SkillsManagerSetup::new(
+            machines(),
+            harness.operations.clone(),
+        )
+        .with_snapshots(snapshots),
+    ))
+}
+
+/// Creates an operation, runs it, and answers it finished.
+async fn run_operation(
+    harness: &Harness,
+    kind: &str,
+    payload: &Value,
+) -> fleet_application::operation::Operation {
+    let created = harness
+        .operations
+        .create(
+            &fleet_auth::LanAllowAllAuthorizer,
+            "anonymous-lan-admin",
+            &fleet_application::operation::NewOperation {
+                kind: kind.to_owned(),
+                payload_json: Some(payload.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the operation must be created");
+    run_next(harness).await;
+    read_operation(harness, &created.id).await
+}
+
+async fn run_next(harness: &Harness) {
+    let report = harness
+        .operations
+        .tick(
+            &skills_chain(harness),
+            "test-worker",
+            fleet_core::SystemClock::now_unix_millis(),
+            60_000,
+        )
+        .await
+        .expect("the tick must run");
+    assert!(report.completed, "{report:?}");
+}
+
+async fn read_operation(harness: &Harness, id: &str) -> fleet_application::operation::Operation {
+    harness
+        .operations
+        .get(
+            &fleet_auth::LanAllowAllAuthorizer,
+            "anonymous-lan-admin",
+            id,
+        )
+        .await
+        .unwrap()
+}
+
+fn json_of(text: Option<&str>) -> Value {
+    serde_json::from_str(text.expect("a stored document")).unwrap()
+}
+
+#[tokio::test]
+async fn a_windows_node_is_set_up_and_deployed_to_without_ssh() {
+    let harness = harness().await;
+    let node = windows_node(&harness, healthy_windows).await;
+
+    // The first inventory says what the machine is, which queues the
+    // pinned Skills Manager install over the node endpoint.
+    let inventory = json!({ "machineId": node.machine_id });
+    let first = run_operation(&harness, "node.inventory", &inventory).await;
+    assert_eq!(first.state, "succeeded", "{:?}", first.error_json);
+    let follow_up = json_of(first.result_json.as_deref())["skillsManager"].clone();
+    assert_eq!(follow_up["status"], "queued", "{follow_up}");
+    run_next(&harness).await;
+    let probe = read_operation(&harness, follow_up["operationId"].as_str().unwrap()).await;
+    assert_eq!(probe.state, "succeeded", "{:?}", probe.error_json);
+    assert_eq!(
+        json_of(probe.result_json.as_deref())["availability"],
+        "available"
+    );
+
+    // Observed once, a later inventory queues nothing.
+    let second = run_operation(&harness, "node.inventory", &inventory).await;
+    assert_eq!(
+        json_of(second.result_json.as_deref())["skillsManager"]["status"],
+        "skipped"
+    );
+
+    let deploy = run_operation(
+        &harness,
+        "skills.deploy",
+        &json!({
+            "machineId": node.machine_id, "endpointId": node.endpoint_id,
+            "auth": { "type": "agent" }, "skillId": "fleet", "agents": ["codex"],
+            "timeoutSeconds": 60,
+        }),
+    )
+    .await;
+    assert_eq!(deploy.state, "succeeded", "{:?}", deploy.error_json);
+
+    // The node was sent typed actions only: the digest it must agree with,
+    // no download address and no script.
+    let seen = node.seen.lock().unwrap();
+    let skills: Vec<Value> = seen
+        .iter()
+        .filter(|command| command.kind == "node.skills")
+        .map(|command| serde_json::from_slice(&command.payload).unwrap())
+        .collect();
+    let pin = fleet_provider_skills_manager::release_pin(Some("windows"), Some("x86_64")).unwrap();
+    assert_eq!(
+        skills,
+        [
+            json!({ "action": "probe", "installSha256": pin.sha256 }),
+            json!({ "action": "version-gate" }),
+            json!({ "action": "deploy", "skill": "fleet", "agents": ["codex"], "dryRun": false }),
+        ]
+    );
+    let ids: std::collections::HashSet<&str> = seen
+        .iter()
+        .map(|command| command.operation_id.as_str())
+        .collect();
+    assert_eq!(ids.len(), seen.len(), "every command has its own id");
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_run_skills_fails_the_operation_with_the_reason() {
+    let harness = harness().await;
+    let node = windows_node(&harness, |command| {
+        if command.kind == "node.inventory" {
+            return healthy_windows(command);
+        }
+        (
+            wire::ResultStatus::Rejected,
+            Value::Null,
+            "the node does not execute \"node.skills\" commands",
+        )
+    })
+    .await;
+    let payload = json!({
+        "machineId": node.machine_id, "endpointId": node.endpoint_id,
+        "auth": { "type": "agent" }, "timeoutSeconds": 60,
+    });
+    let old = run_operation(&harness, "skills.probe", &payload).await;
+    assert_eq!(old.state, "failed");
+    let error = json_of(old.error_json.as_deref());
+    assert_eq!(error["reason"], "connection_failed", "{error}");
+    assert!(
+        error["detail"]
+            .as_str()
+            .unwrap()
+            .contains("run the install command on the machine again"),
+        "{error}"
+    );
+
+    // Library operations have no Windows form on either route.
+    let mut library = payload.clone();
+    library["reference"] = json!("fleet");
+    let check = run_operation(&harness, "skills.check", &library).await;
+    assert_eq!(
+        json_of(check.error_json.as_deref())["reason"],
+        "unsupported_guest_os"
+    );
+
+    // The session ends: the operation says so instead of waiting.
+    assert!(harness.gateway.close_session(&node.machine_id));
+    wait_until(
+        async || harness.gateway.session_of(&node.machine_id).await.is_none(),
+        "the session must close",
+    )
+    .await;
+    let offline = run_operation(&harness, "skills.probe", &payload).await;
+    let error = json_of(offline.error_json.as_deref());
+    assert!(
+        error["detail"].as_str().unwrap().contains("not connected"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_real_node_off_windows_refuses_a_skills_command() {
+    let harness = harness().await;
+    let (state_dir, machine_id, shutdown) = start_real_node(&harness, "linux-node").await;
+    for (action, id) in [
+        (json!({ "action": "version-gate" }), "op-s:gate"),
+        (
+            json!({ "action": "deploy", "skill": "fleet", "agents": ["codex"], "dryRun": false }),
+            "op-s:run",
+        ),
+    ] {
+        let result = harness
+            .gateway
+            .dispatch(
+                &machine_id,
+                wire::Command {
+                    operation_id: id.to_owned(),
+                    kind: "node.skills".to_owned(),
+                    kind_schema_version: 1,
+                    deadline_unix_millis: i64::MAX,
+                    idempotency_key: String::new(),
+                    authorization_digest: String::new(),
+                    max_output_bytes: 256 * 1024,
+                    cancellation: wire::CancellationPolicy::BestEffort as i32,
+                    payload: action.to_string().into_bytes(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, wire::ResultStatus::Rejected as i32);
+        assert!(result.fault.unwrap().message.contains("only on Windows"));
+    }
+    // A version check is harmless to repeat, so only the deploy is kept.
+    let journal = std::fs::read_to_string(state_dir.join("journal.ndjson")).unwrap();
+    assert!(journal.contains("op-s:run"), "{journal}");
+    assert!(!journal.contains("op-s:gate"), "{journal}");
+    let _ = shutdown.send(());
 }

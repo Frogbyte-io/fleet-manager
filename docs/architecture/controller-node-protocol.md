@@ -74,6 +74,8 @@ The local API exposes a smaller allowlisted surface than the controller API. It 
 
 Node providers run under the least-privileged service account. Privileged actions require a platform-specific helper/allowlist rather than running all of `fleetd` as root/Administrator. Initial implementation may support a deliberately small privileged surface (service installation/update and selected package actions) and mark unsupported operations clearly.
 
+`node.skills` is the first privileged kind ([ADR 0022](../adr/0022-windows-node.md)), on Windows only. Its payload is one typed action (`version-gate`, `probe`, `deploy`, `undeploy`, `catalog-rollout`, `referenced-rollout`) and its values. The node checks the values, builds the script from the copy compiled into it, and runs it under Windows PowerShell with a deadline that ends the whole process tree. The controller never sends script text or a download address: for an install it sends only the digest it expects, and the node refuses when its own built-in release differs. One operation can take two actions, so their command IDs are `<operation>:gate` and `<operation>:run`. The version check and the probe are harmless to repeat and stay out of the journal; everything else is journaled. A payload in either direction is at most 896 KiB, inside the 1 MiB frame.
+
 Process execution requirements:
 
 - Argument arrays by default; shell execution must be explicit in a reviewed recipe/action.

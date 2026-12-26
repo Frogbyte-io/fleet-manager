@@ -1,21 +1,26 @@
-//! Node command execution: the two kinds a node can be asked to run.
+//! Node command execution: the kinds a node can be asked to run.
 //!
 //! `node.noop` does bounded, observable no work; `node.diagnostic` reports
 //! the node's own facts — software version, platform, monotonic uptime, and
 //! the journal's size. Neither spawns a process, touches a shell, or reads
-//! anything but this daemon's own state: those are distinct, privileged
-//! command kinds for later issues, per
-//! `docs/architecture/controller-node-protocol.md#commands-and-privilege`.
+//! anything but this daemon's own state. `node.inventory` runs the fixed
+//! probes. `node.skills` is the one privileged kind, on Windows only: it runs
+//! a script built into this program, chosen and filled in by a typed action
+//! (`fleet_provider_skills_manager::node`), never text the controller sent.
+//! See `docs/architecture/controller-node-protocol.md#commands-and-privilege`.
 //!
 //! Every execution follows the journal contract: acceptance is recorded
 //! before work starts, the result is recorded before it is reported, and a
 //! command that already has a terminal result is replayed from the journal
-//! instead of re-executed.
+//! instead of re-executed. A `node.skills` action that is harmless to repeat
+//! (a version check or a probe) stays out of the journal: its answer can be
+//! hundreds of kilobytes, and running it again gives a newer one.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fleet_protocol::wire;
+use fleet_provider_skills_manager::node as skills;
 
 use crate::inventory::InventoryState;
 use crate::journal::{JournalFault, JournalResult, NodeJournal};
@@ -23,7 +28,15 @@ use crate::probes::{ProbeRunner, standard_probes};
 use crate::state::NodeState;
 
 /// The command kinds this build executes. Anything else is rejected.
-pub const SUPPORTED_KINDS: [&str; 3] = ["node.noop", "node.diagnostic", "node.inventory"];
+pub const SUPPORTED_KINDS: [&str; 4] = [
+    "node.noop",
+    "node.diagnostic",
+    "node.inventory",
+    skills::COMMAND_KIND,
+];
+
+/// The longest a skills action may run, whatever deadline the command names.
+const MAX_SKILLS_DURATION: Duration = Duration::from_hours(1);
 
 /// The result of executing (or refusing) one command.
 #[derive(Clone, Debug)]
@@ -52,6 +65,7 @@ pub fn deadline_passed(deadline_unix_millis: i64) -> bool {
 ///
 /// Fails when the journal refuses a write; the caller then answers with a
 /// failed result rather than executing twice on a retry.
+#[allow(clippy::too_many_lines)]
 pub fn execute(
     journal: &Arc<NodeJournal>,
     state: &Arc<NodeState>,
@@ -64,6 +78,13 @@ pub fn execute(
             wire::FaultCode::MalformedIdentity,
             "the command carries no operation id",
         ));
+    }
+    if command.kind == skills::COMMAND_KIND
+        && !deadline_passed(command.deadline_unix_millis)
+        && let Ok(action) = serde_json::from_slice::<skills::SkillsAction>(&command.payload)
+        && action.is_repeatable()
+    {
+        return Ok(run_skills(skills::powershell().as_deref(), command));
     }
     if !SUPPORTED_KINDS.contains(&command.kind.as_str()) {
         // The refusal is journaled as terminal, so a redelivery replays it
@@ -140,6 +161,7 @@ pub fn execute(
             output_truncated: false,
         },
         "node.inventory" => collect_inventory(inventory, command)?,
+        skills::COMMAND_KIND => run_skills(skills::powershell().as_deref(), command),
         other => rejected(
             wire::FaultCode::SessionRejected,
             &format!("the node does not execute {other:?} commands"),
@@ -201,6 +223,56 @@ fn collect_inventory(
         fault: None,
         output_truncated: truncated,
     })
+}
+
+/// Runs one skills action with `powershell`, which only Windows has. The
+/// answer always fits the command's output bound: an answer that does not
+/// is reported as cut, without its text.
+fn run_skills(powershell: Option<&std::path::Path>, command: &wire::Command) -> CommandOutcome {
+    let Some(powershell) = powershell else {
+        return rejected(
+            wire::FaultCode::SessionRejected,
+            "skills run over a node only on Windows; use the machine's SSH endpoint",
+        );
+    };
+    let action = match serde_json::from_slice::<skills::SkillsAction>(&command.payload) {
+        Ok(action) => action,
+        Err(error) => {
+            return rejected(
+                wire::FaultCode::MalformedFrame,
+                &format!("this node does not know the skills action: {error}"),
+            );
+        }
+    };
+    let left = command.deadline_unix_millis - fleet_core::SystemClock::now_unix_millis();
+    let deadline = Duration::from_millis(u64::try_from(left).unwrap_or(0)).min(MAX_SKILLS_DURATION);
+    let mut result = match skills::run(powershell, &action, deadline) {
+        Ok(result) => result,
+        Err(message) => {
+            return CommandOutcome {
+                status: wire::ResultStatus::Failed,
+                payload: String::new(),
+                fault: Some(JournalFault {
+                    code: wire::FaultCode::SessionRejected as i32,
+                    message,
+                }),
+                output_truncated: false,
+            };
+        }
+    };
+    let bound = usize::try_from(command.max_output_bytes).unwrap_or(usize::MAX);
+    let mut payload = serde_json::to_string(&result).unwrap_or_default();
+    if payload.len() > bound {
+        result.stdout = String::new();
+        result.truncated_stdout = true;
+        payload = serde_json::to_string(&result).unwrap_or_default();
+    }
+    CommandOutcome {
+        status: wire::ResultStatus::Succeeded,
+        payload,
+        fault: None,
+        output_truncated: result.truncated_stdout || result.truncated_stderr,
+    }
 }
 
 fn rejected(code: wire::FaultCode, message: &str) -> CommandOutcome {
@@ -387,5 +459,32 @@ mod tests {
         assert_eq!(facts["os"], std::env::consts::OS);
         assert!(facts["journalRecords"].as_i64().unwrap() >= 1);
         assert!(outcome.payload.len() < 4096);
+    }
+
+    #[test]
+    fn a_skills_answer_over_the_bound_is_reported_as_cut() {
+        let candidate = std::env::var("FLEET_PWSH").unwrap_or_else(|_| "pwsh".to_owned());
+        let powershell = skills::powershell().unwrap_or_else(|| candidate.into());
+        let mut command = command(skills::COMMAND_KIND, "op-s");
+        command.payload = br#"{"action":"version-gate"}"#.to_vec();
+        let outcome = run_skills(Some(&powershell), &command);
+        if outcome.status == wire::ResultStatus::Failed {
+            eprintln!("SKIPPED: no working PowerShell: {:?}", outcome.fault);
+            return;
+        }
+        assert_eq!(outcome.status, wire::ResultStatus::Succeeded);
+        let whole: skills::ActionResult = serde_json::from_str(&outcome.payload).unwrap();
+        assert_eq!(whole.exit_code, Some(0), "{}", whole.stderr);
+        assert!(!whole.stdout.is_empty());
+
+        command.max_output_bytes = u32::try_from(outcome.payload.len() - 1).unwrap();
+        let cut = run_skills(Some(&powershell), &command);
+        assert!(cut.output_truncated);
+        let cut: skills::ActionResult = serde_json::from_str(&cut.payload).unwrap();
+        assert!(cut.truncated_stdout && cut.stdout.is_empty());
+
+        command.payload = br#"{"action":"run","script":"whoami"}"#.to_vec();
+        let refused = run_skills(Some(&powershell), &command);
+        assert_eq!(refused.status, wire::ResultStatus::Rejected);
     }
 }

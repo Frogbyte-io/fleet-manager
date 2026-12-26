@@ -15753,7 +15753,7 @@
           },
           "endpointId": {
             "type": "string",
-            "description": "SSH endpoint id."
+            "description": "The endpoint id: SSH, or a Windows node."
           },
           "machineId": {
             "type": "string",
@@ -33842,7 +33842,7 @@
           },
           "endpointId": {
             "type": "string",
-            "description": "The SSH endpoint id to act through."
+            "description": "The endpoint id to act through: SSH, or a Windows node."
           },
           "force": {
             "type": "boolean",
