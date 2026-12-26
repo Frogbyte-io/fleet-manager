@@ -24,6 +24,9 @@ name: Release
 # signs with) and attestations: write (to store the attestation on this
 # repository), on publish only. check-workflows.mjs allows those two scopes
 # in this workflow's publish job and nowhere else; see .github/SECURITY.md.
+#
+# npm publishes @frogbyte/fleet for the same release, with this run's OIDC
+# identity (npm trusted publishing) instead of an npm token.
 
 on:
   push:
@@ -200,6 +203,8 @@ jobs:
       # names this job.
       id-token: write
       attestations: write
+    outputs:
+      already-published: ${{ steps.existing.outputs.published }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -303,6 +308,49 @@ jobs:
             fleetd-windows-x86_64.exe \
             fleetd-background-windows-x86_64.exe \
             SHA256SUMS
+
+  npm:
+    name: Publish @frogbyte/fleet
+    needs: [version, publish]
+    # The package belongs to the release this run created. A run that found the
+    # release already published has nothing new to put on npm.
+    if: needs.publish.outputs.already-published != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # npm trusted publishing; the policy exception in check-workflows.mjs
+      # names this job. npm also publishes provenance with it.
+      id-token: write
+    # Pinned to commits, since they run beside that OIDC token.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: node
+        shell: bash
+        run: grep '^NODE_VERSION=' .github/toolchain.env | tr -d '\r' | sed 's/^NODE_VERSION=/version=/' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - name: Stage and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # npm never takes a version twice, and the workspace version does not
+          # change with every release: the run number is the patch part.
+          npm_version="${VERSION%.*}.${GITHUB_RUN_NUMBER}"
+          if [ "$(npm view "@frogbyte/fleet@${npm_version}" version 2>/dev/null || true)" = "${npm_version}" ]; then
+            echo "@frogbyte/fleet@${npm_version} is already on npm."
+            exit 0
+          fi
+          gh release download "${TAG}" --pattern SHA256SUMS --dir "${RUNNER_TEMP}"
+          node packages/fleet/scripts/stage.mjs "${TAG}" "${RUNNER_TEMP}/SHA256SUMS" "${npm_version}" "${RUNNER_TEMP}/fleet"
+          npm publish "${RUNNER_TEMP}/fleet"
 
   latest:
     name: Mark the latest release

@@ -7,8 +7,8 @@
 // workflow that adds a secret looks exactly like the workflow that does not.
 // This asserts the property instead of documenting it, and covers the two
 // neighbouring supply-chain footguns — an over-broad GITHUB_TOKEN and a
-// third-party action pinned to a mutable tag. One job may hold the two scopes
-// that build provenance needs; JOB_WRITE_EXCEPTIONS names it.
+// third-party action pinned to a mutable tag. Two release jobs may hold more;
+// JOB_WRITE_EXCEPTIONS names them.
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,15 +20,20 @@ const repoRoot = resolve(join(dirname(fileURLToPath(import.meta.url)), '..', '..
 const FORBIDDEN_TRIGGERS = ['pull_request_target'];
 // The only secret CI may use: the ephemeral, per-run, read-scoped token.
 const ALLOWED_SECRET = 'GITHUB_TOKEN';
-// The one exception to "only contents may be written", approved by the
+// The exceptions to "only contents may be written". `publish`, approved by the
 // maintainer on 2026-11-07: the release job signs build provenance for the
 // binaries it publishes. id-token: write mints the OIDC token Sigstore signs
 // with, and attestations: write stores the attestation on this repository.
+// `npm`, approved on 2026-12-26: id-token: write is how npm trusted publishing
+// identifies this workflow, instead of a stored npm token.
 // Keyed by workflow path and job id, so the same grant in another workflow, in
 // another job of this one, or at the workflow level is still refused.
 // See .github/SECURITY.md.
 const JOB_WRITE_EXCEPTIONS = {
-  '.github/workflows/release.yml': { publish: ['id-token', 'attestations'] },
+  '.github/workflows/release.yml': {
+    publish: ['id-token', 'attestations'],
+    npm: ['id-token'],
+  },
 };
 
 function yamlFiles(dir) {

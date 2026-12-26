@@ -18,9 +18,9 @@ export const ASSETS = {
 };
 
 export const USAGE = `Usage:
-  npx @frogbyte-io/fleet join http://<controller>:<port> [--name <name>] [--tag <tag>]...
-  npx @frogbyte-io/fleet status
-  npx @frogbyte-io/fleet uninstall`;
+  npx @frogbyte/fleet@latest join http://<controller>:<port> [--name <name>] [--tag <tag>]...
+  npx @frogbyte/fleet status
+  npx @frogbyte/fleet uninstall`;
 
 /** The fleetctl arguments for this command line; throws on a bad one. */
 export function fleetctlArgs(argv) {

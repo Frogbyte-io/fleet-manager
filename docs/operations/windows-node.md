@@ -14,10 +14,10 @@ The machine must be on the controller's tailnet. In a normal PowerShell, as
 the account the coding agents use:
 
 ```powershell
-npx @frogbyte-io/fleet join http://<controller>:<port>
+npx @frogbyte/fleet@latest join http://<controller>:<port>
 ```
 
-The package is not on npm yet. Until it is, download
+Without Node.js, download
 `fleetctl-windows-x86_64.exe`, `fleetd-windows-x86_64.exe` and
 `fleetd-background-windows-x86_64.exe` from one release, check them against its
 `SHA256SUMS`, save them in one folder as `fleetctl.exe`, `fleetd.exe` and

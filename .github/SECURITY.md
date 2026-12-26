@@ -50,7 +50,7 @@ build if a workflow:
 - grants a write permission other than `contents`, at the workflow level or
   on any single job — `packages: write` and `id-token: write` are how a
   publish or a cloud deploy gets its credentials, and neither leaves a
-  stored secret behind to grep for (the one exception is below);
+  stored secret behind to grep for (the two exceptions are below);
 - uses the `pull_request_target` trigger, which runs with a writable token
   against code a fork controls;
 - or refers to a third-party action by a mutable tag.
@@ -97,6 +97,17 @@ and the exception grants no other scope. Widening it needs the same explicit
 approval. Because the action that signs runs with that OIDC token,
 `actions/attest-build-provenance` is pinned to a full commit SHA, although
 `actions/` actions may otherwise be used by major tag.
+
+### The npm publishing exception
+
+The `npm` job of `release.yml` holds `id-token: write` (approved by the
+maintainer on 2026-12-26). It publishes `@frogbyte/fleet` through
+[npm trusted publishing](https://docs.npmjs.com/trusted-publishers): npm
+accepts the run's OIDC identity because the package names this repository and
+`release.yml` as its publisher. No npm token is stored here, and npm publishes
+provenance for the package. `check-workflows.mjs` lists this job next to
+`publish`; it gets that one scope and no other. Its actions are pinned to
+commits.
 
 ## Third-party actions are pinned to commits
 
