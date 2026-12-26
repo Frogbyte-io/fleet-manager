@@ -947,11 +947,18 @@ name = "fleet-provider-skills-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "fleet-application",
  "fleet-core",
+ "fleet-provider-ssh",
+ "known-folders",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "win32job",
 ]
 
 [[package]]

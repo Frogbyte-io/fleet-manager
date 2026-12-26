@@ -47,7 +47,7 @@ pub enum SkillsAuthDto {
 pub struct StartSkillsOperationRequest {
     /// The machine to act on (must match the path's machine).
     pub machine_id: String,
-    /// The SSH endpoint id to act through.
+    /// The endpoint id to act through: SSH, or a Windows node.
     pub endpoint_id: String,
     /// How the endpoint authenticates.
     pub auth: SkillsAuthDto,

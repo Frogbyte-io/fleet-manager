@@ -54,7 +54,6 @@ pub mod registry_enrich;
 pub mod site_exec;
 pub mod skills;
 pub mod skills_setup;
-pub mod skills_windows;
 pub mod source;
 pub mod source_poller;
 pub mod ssh_identity;

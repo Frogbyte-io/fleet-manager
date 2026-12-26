@@ -23,15 +23,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use fleet_application::catalog_installs::CatalogInstall;
 use fleet_application::machine::MachinePort;
 use fleet_application::operation::{Operation, Operations};
 use fleet_application::worker::OperationExecutor;
-use fleet_provider_ssh::{ExecutionLimiter, ScriptMetadata, SshConnectionSpec};
+use fleet_protocol::wire;
+use fleet_provider_skills_manager::node::{self, ActionResult, SkillFile, SkillsAction};
+use fleet_provider_skills_manager::windows as skills_windows;
+use fleet_provider_ssh::{ExecutionLimiter, ExecutionResult, ScriptMetadata, SshConnectionSpec};
 
 use crate::exec::{MAX_SCRIPT_TIMEOUT, endpoint_guest_os, resolve_ssh_endpoint_any_os};
-use crate::skills_windows;
+use crate::gateway::{DispatchError, GatewayService};
 
 /// The version gate's outcome, typed so each failure keeps its own public
 /// reason.
@@ -62,6 +64,25 @@ pub const TESTED_CLI_VERSION: &str = "1.40.0";
 
 /// The deadline bound for one skills operation.
 pub const MAX_SKILLS_TIMEOUT: u64 = MAX_SCRIPT_TIMEOUT;
+
+/// How long the controller waits past an action's deadline for the node's
+/// answer: the node ends the action itself and then reports it.
+const NODE_ANSWER_MARGIN: Duration = Duration::from_secs(10);
+
+/// Where the resolved endpoint's work runs.
+#[derive(Clone, Debug)]
+enum Target {
+    /// Over SSH: the controller sends the fixed script.
+    Ssh(SshConnectionSpec),
+    /// On the machine's own Windows node (ADR 0022): the controller sends a
+    /// typed action, and the node runs the same script it has built in.
+    Node {
+        /// The machine whose node runs the action.
+        machine_id: String,
+        /// The operation the action belongs to.
+        operation_id: String,
+    },
+}
 
 /// How the endpoint authenticates.
 #[derive(Debug, serde::Deserialize)]
@@ -202,6 +223,7 @@ pub struct SkillsExecutor {
     snapshots: Option<Arc<dyn fleet_application::skills::SkillsPort>>,
     catalog: Option<Arc<dyn fleet_application::skill_catalog::SkillCatalogPort>>,
     installs: Option<Arc<dyn fleet_application::catalog_installs::CatalogInstallPort>>,
+    gateway: Option<Arc<GatewayService>>,
     /// Retained for the provider's isolated directory lifetime.
     #[allow(dead_code)]
     work_dir: std::path::PathBuf,
@@ -216,19 +238,25 @@ impl std::fmt::Debug for SkillsExecutor {
 impl SkillsExecutor {
     async fn catalog_target(
         &self,
+        operation_id: &str,
         payload: &CatalogRolloutPayload,
         windows_values: &[WindowsValue<'_>],
-    ) -> Result<(SshConnectionSpec, Duration), (&'static str, String)> {
+    ) -> Result<(Target, Duration), (&'static str, String)> {
         let budget = deadline(payload.timeout_seconds);
         let started = Instant::now();
-        let spec = self
-            .resolve(&payload.machine_id, &payload.endpoint_id, &payload.auth)
+        let target = self
+            .resolve(
+                operation_id,
+                &payload.machine_id,
+                &payload.endpoint_id,
+                &payload.auth,
+            )
             .await
             .map_err(|detail| ("connection_failed", detail))?;
         // Resolving reads Fleet's own records only. What a Windows native
         // program cannot take is refused here, before the version gate
-        // opens the first SSH session to the endpoint.
-        if is_windows(&spec)
+        // first reaches the machine.
+        if is_windows(&target)
             && let Some(detail) = windows_refusal(&payload.agents, windows_values)
         {
             return Err(("invalid_request", detail));
@@ -240,7 +268,7 @@ impl SkillsExecutor {
                 "the catalog rollout reached its deadline while resolving the machine".to_owned(),
             ));
         }
-        match self.version_gate(&spec, gate_budget).await {
+        match self.version_gate(&target, gate_budget).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
                 return Err((
@@ -264,7 +292,7 @@ impl SkillsExecutor {
                 "the catalog rollout reached its deadline during the version gate".to_owned(),
             ));
         }
-        Ok((spec, remaining))
+        Ok((target, remaining))
     }
 
     async fn catalog_rollout(
@@ -374,7 +402,10 @@ impl SkillsExecutor {
                     skills_windows::is_native_token,
                 ),
             ];
-            let (spec, remaining) = match self.catalog_target(&payload, &windows_values).await {
+            let (target, remaining) = match self
+                .catalog_target(&operation.id, &payload, &windows_values)
+                .await
+            {
                 Ok(target) => target,
                 Err((code, detail)) => {
                     return complete_failure(operations, &operation.id, code, &detail).await;
@@ -383,6 +414,12 @@ impl SkillsExecutor {
             let is_git = reference.starts_with("https://")
                 || reference.starts_with("ssh://")
                 || reference.ends_with(".git");
+            let action = SkillsAction::ReferencedRollout {
+                name: version.name.clone(),
+                reference: install_reference.clone(),
+                git: is_git,
+                agents: payload.agents.clone(),
+            };
             let mut args = vec![
                 version.name.clone(),
                 install_reference,
@@ -399,12 +436,14 @@ impl SkillsExecutor {
                 environment: Vec::new(),
                 arguments: args,
             };
-            let script = if is_windows(&spec) {
+            let script = if is_windows(&target) {
                 skills_windows::referenced_rollout_script()
             } else {
                 referenced_rollout_script()
             };
-            let (result, detail) = self.run(&spec, &script, &metadata, remaining).await;
+            let (result, detail) = self
+                .run(&target, Some(&action), &script, &metadata, remaining)
+                .await;
             return finish_referenced_rollout(
                 operations,
                 &operation.id,
@@ -422,7 +461,10 @@ impl SkillsExecutor {
             &version.name,
             skills_windows::is_skill_name,
         )];
-        let (spec, remaining) = match self.catalog_target(&payload, &windows_values).await {
+        let (target, remaining) = match self
+            .catalog_target(&operation.id, &payload, &windows_values)
+            .await
+        {
             Ok(target) => target,
             Err((code, detail)) => {
                 return complete_failure(operations, &operation.id, code, &detail).await;
@@ -437,31 +479,40 @@ impl SkillsExecutor {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let mut arguments = vec![
-            version.name.clone(),
-            version.content_digest.clone(),
-            version.content.files.len().to_string(),
-        ];
-        for file in &version.content.files {
-            let digest = sha256_hex(file.content.as_bytes());
-            arguments.push(file.path.clone());
-            arguments
-                .push(base64::engine::general_purpose::STANDARD.encode(file.content.as_bytes()));
-            arguments.push(digest);
-        }
-        arguments.push(payload.agents.len().to_string());
-        arguments.extend(payload.agents.iter().cloned());
+        let files: Vec<SkillFile> = version
+            .content
+            .files
+            .iter()
+            .map(|file| SkillFile {
+                path: file.path.clone(),
+                content: file.content.clone(),
+                sha256: sha256_hex(file.content.as_bytes()),
+            })
+            .collect();
         let metadata = ScriptMetadata {
             working_directory: String::new(),
             environment: Vec::new(),
-            arguments,
+            arguments: node::catalog_rollout_arguments(
+                &version.name,
+                &version.content_digest,
+                &files,
+                &payload.agents,
+            ),
         };
-        let script = if is_windows(&spec) {
+        let action = SkillsAction::CatalogRollout {
+            name: version.name.clone(),
+            digest: version.content_digest.clone(),
+            files,
+            agents: payload.agents.clone(),
+        };
+        let script = if is_windows(&target) {
             skills_windows::catalog_rollout_script()
         } else {
             catalog_rollout_script()
         };
-        let (result, detail) = self.run(&spec, &script, &metadata, remaining).await;
+        let (result, detail) = self
+            .run(&target, Some(&action), &script, &metadata, remaining)
+            .await;
         if result
             .as_ref()
             .is_some_and(|result| !result.killed_by_deadline && result.exit_code == Some(0))
@@ -494,6 +545,7 @@ impl SkillsExecutor {
             snapshots: None,
             catalog: None,
             installs: None,
+            gateway: None,
             work_dir,
         }
     }
@@ -529,12 +581,46 @@ impl SkillsExecutor {
         self
     }
 
+    /// Attach the node gateway, so an action can run on a machine's own
+    /// Windows node (ADR 0022). Without it only SSH endpoints work.
+    #[must_use]
+    pub fn with_gateway(mut self, gateway: Arc<GatewayService>) -> Self {
+        self.gateway = Some(gateway);
+        self
+    }
+
     async fn resolve(
         &self,
+        operation_id: &str,
         machine_id: &str,
         endpoint_id: &str,
         auth: &Auth,
-    ) -> Result<SshConnectionSpec, String> {
+    ) -> Result<Target, String> {
+        let machine = self
+            .machines
+            .get(machine_id)
+            .await
+            .map_err(|failure| failure.to_string())?;
+        if machine.endpoints.iter().any(|endpoint| {
+            endpoint.id == endpoint_id && endpoint.kind == fleet_core::EndpointKind::Fleetd
+        }) {
+            // The node decides for itself; a machine already known to run
+            // something else gets the reason without a round trip.
+            if machine.capabilities.iter().any(|fact| {
+                fact.namespace == "os"
+                    && fact.name == "family"
+                    && fact
+                        .value
+                        .as_deref()
+                        .is_some_and(|family| !family.eq_ignore_ascii_case("windows"))
+            }) {
+                return Err("skills run over a node endpoint only on Windows; use the machine's SSH endpoint".to_owned());
+            }
+            return Ok(Target::Node {
+                machine_id: machine_id.to_owned(),
+                operation_id: operation_id.to_owned(),
+            });
+        }
         let ssh_auth = match auth {
             Auth::Agent => fleet_provider_ssh::SshAuth::Agent,
             Auth::IdentityFile { path } => {
@@ -553,16 +639,39 @@ impl SkillsExecutor {
         {
             spec.guest_os = fleet_core::GuestOs::Windows;
         }
-        Ok(spec)
+        Ok(Target::Ssh(spec))
     }
 
+    /// Runs one step on the target: the script over SSH, or the same step as
+    /// a typed action on the node. A step without an action (the library
+    /// kinds, which have no Windows form) never reaches a node.
     async fn run(
         &self,
-        spec: &SshConnectionSpec,
+        target: &Target,
+        action: Option<&SkillsAction>,
         script: &str,
         metadata: &ScriptMetadata,
         deadline: Duration,
-    ) -> (Option<fleet_provider_ssh::ExecutionResult>, Option<String>) {
+    ) -> (Option<ExecutionResult>, Option<String>) {
+        let spec = match target {
+            Target::Ssh(spec) => spec,
+            Target::Node {
+                machine_id,
+                operation_id,
+            } => {
+                let outcome = match action {
+                    Some(action) => {
+                        self.run_on_node(machine_id, operation_id, action, deadline)
+                            .await
+                    }
+                    None => Err("this operation does not run on a node".to_owned()),
+                };
+                return match outcome {
+                    Ok(result) => (Some(result), None),
+                    Err(detail) => (None, Some(detail)),
+                };
+            }
+        };
         let provider = self.provider.clone();
         let limiter = self.limiter.clone();
         let spec = spec.clone();
@@ -586,6 +695,97 @@ impl SkillsExecutor {
                 Err(error) => (None, Some(error.to_string())),
             },
         )
+    }
+
+    /// Runs one action on the machine's node and answers as the script does
+    /// over SSH, or says why there is no answer.
+    async fn run_on_node(
+        &self,
+        machine_id: &str,
+        operation_id: &str,
+        action: &SkillsAction,
+        deadline: Duration,
+    ) -> Result<ExecutionResult, String> {
+        let gateway = self
+            .gateway
+            .as_ref()
+            .ok_or("this controller has no node gateway")?;
+        let payload = serde_json::to_vec(action)
+            .map_err(|error| format!("the action does not serialize: {error}"))?;
+        if payload.len() > fleet_protocol::MAX_COMMAND_PAYLOAD_BYTES as usize {
+            return Err(format!(
+                "the skill is too large to send to a node: {} KiB, at most {} KiB",
+                payload.len().div_ceil(1024),
+                fleet_protocol::MAX_COMMAND_PAYLOAD_BYTES / 1024
+            ));
+        }
+        // One operation can take two steps, and a node replays a command id
+        // it already finished, so each step has its own.
+        let step = if matches!(action, SkillsAction::VersionGate {}) {
+            "gate"
+        } else {
+            "run"
+        };
+        let command_id = format!("{operation_id}:{step}");
+        let command = wire::Command {
+            operation_id: command_id.clone(),
+            kind: node::COMMAND_KIND.to_owned(),
+            kind_schema_version: 1,
+            deadline_unix_millis: fleet_core::SystemClock::now_unix_millis()
+                .saturating_add(i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX)),
+            idempotency_key: String::new(),
+            authorization_digest: String::new(),
+            max_output_bytes: fleet_protocol::MAX_RESULT_PAYLOAD_BYTES,
+            cancellation: wire::CancellationPolicy::BestEffort as i32,
+            payload,
+        };
+        let outcome = tokio::time::timeout(
+            deadline + NODE_ANSWER_MARGIN,
+            gateway.dispatch(machine_id, command),
+        )
+        .await
+        .unwrap_or(Err(DispatchError::Timeout {
+            operation_id: command_id,
+        }));
+        let result = match outcome {
+            Ok(result) => result,
+            // No answer in time is what a killed SSH session looks like: the
+            // machine's state is unknown.
+            Err(DispatchError::Timeout { .. }) => {
+                return Ok(ExecutionResult {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated_stdout: false,
+                    truncated_stderr: false,
+                    killed_by_deadline: true,
+                });
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        // The fault is node-supplied text.
+        let fault = || {
+            result.fault.as_ref().map_or_else(
+                || "the node gave no reason".to_owned(),
+                |fault| fleet_core::scrub_failure_detail(&fault.message),
+            )
+        };
+        match wire::ResultStatus::try_from(result.status) {
+            Ok(wire::ResultStatus::Succeeded) => {
+                serde_json::from_slice::<ActionResult>(&result.payload)
+                    .map(ExecutionResult::from)
+                    .map_err(|_| "the node answered in an unknown shape".to_owned())
+            }
+            Ok(wire::ResultStatus::Rejected) => Err(format!(
+                "the node refused the command: {}; if its Fleet version is older than the controller's, run the install command on the machine again",
+                fault()
+            )),
+            Ok(wire::ResultStatus::TimedOut) => Err(
+                "the command reached the node after its deadline and was not run; check the machine's clock"
+                    .to_owned(),
+            ),
+            _ => Err(format!("the node could not run the command: {}", fault())),
+        }
     }
 }
 
@@ -793,15 +993,20 @@ impl SkillsExecutor {
         for agent in &payload.agents {
             validate_id(agent, "an agent id")?;
         }
-        let spec = self
-            .resolve(&payload.machine_id, &payload.endpoint_id, &payload.auth)
+        let target = self
+            .resolve(
+                &operation.id,
+                &payload.machine_id,
+                &payload.endpoint_id,
+                &payload.auth,
+            )
             .await?;
         // The library and preset kinds have no Windows scripts yet (#609
         // covers probe, deploy, undeploy and catalog rollouts); a Bash
         // script is never sent to an endpoint recorded as Windows. An
         // endpoint whose OS is not recorded yet keeps the Bash scripts
         // (ADR 0021 decision 4).
-        if is_windows(&spec) {
+        if is_windows(&target) {
             return complete_failure(
                 operations,
                 &operation.id,
@@ -816,7 +1021,7 @@ impl SkillsExecutor {
             validate_root(root)?;
         }
         let operation_deadline = deadline(payload.timeout_seconds);
-        match self.version_gate(&spec, operation_deadline).await {
+        match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
                 return complete_failure(
@@ -918,15 +1123,20 @@ impl SkillsExecutor {
             arguments,
         };
         let (result, detail) = self
-            .run(&spec, &script, &metadata, operation_deadline)
+            .run(&target, None, &script, &metadata, operation_deadline)
             .await;
         finish_cli(operations, &operation.id, result, detail, action).await
     }
 
     async fn probe(&self, operations: &Operations, operation: &Operation) -> Result<(), String> {
         let payload: ProbePayload = payload(operation)?;
-        let spec = self
-            .resolve(&payload.machine_id, &payload.endpoint_id, &payload.auth)
+        let target = self
+            .resolve(
+                &operation.id,
+                &payload.machine_id,
+                &payload.endpoint_id,
+                &payload.auth,
+            )
             .await?;
         operations
             .record_progress(&operation.id, Some(0), Some(1), Some("probing the CLI"))
@@ -961,7 +1171,7 @@ impl SkillsExecutor {
                 return Err("the artifact sha256 must be 64 hex characters".to_owned());
             }
         }
-        let windows = is_windows(&spec);
+        let windows = is_windows(&target);
         if windows {
             // Windows takes no external root yet, and the pinned URL reaches
             // `curl.exe` as a native argument (ADR 0021 decision 3).
@@ -1005,7 +1215,14 @@ impl SkillsExecutor {
         } else {
             probe_script()
         };
-        let (result, detail) = self.run(&spec, &script, &metadata, deadline).await;
+        // A node installs only the release built into it, so it gets the
+        // digest the controller expects and never the URL.
+        let action = SkillsAction::Probe {
+            install_sha256: payload.artifact_sha256.clone(),
+        };
+        let (result, detail) = self
+            .run(&target, Some(&action), &script, &metadata, deadline)
+            .await;
         match (result, detail) {
             (Some(result), _) if result.killed_by_deadline => {
                 complete_failure(
@@ -1137,12 +1354,17 @@ impl SkillsExecutor {
         for agent in &payload.agents {
             validate_id(agent, "an agent id")?;
         }
-        let spec = self
-            .resolve(&payload.machine_id, &payload.endpoint_id, &payload.auth)
+        let target = self
+            .resolve(
+                &operation.id,
+                &payload.machine_id,
+                &payload.endpoint_id,
+                &payload.auth,
+            )
             .await?;
         // Every external root is refused on Windows, so the POSIX root check
         // runs only for the Bash scripts.
-        if is_windows(&spec) {
+        if is_windows(&target) {
             if let Some(detail) = windows_mutation_refusal(
                 &payload.skill_id,
                 &payload.agents,
@@ -1158,7 +1380,7 @@ impl SkillsExecutor {
         // degrades explicitly instead of guessing. One deadline covers
         // the gate and the mutation together.
         let operation_deadline = deadline(payload.timeout_seconds);
-        match self.version_gate(&spec, operation_deadline).await {
+        match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
                 return complete_failure(
@@ -1206,7 +1428,12 @@ impl SkillsExecutor {
         // skills root rides the environment.
         let mut arguments = vec![payload.skill_id.clone()];
         arguments.extend(payload.agents.iter().cloned());
-        let script = if is_windows(&spec) {
+        let action = SkillsAction::Deploy {
+            skill: payload.skill_id.clone(),
+            agents: payload.agents.clone(),
+            dry_run: payload.dry_run,
+        };
+        let script = if is_windows(&target) {
             skills_windows::mutation_script("deploy", payload.dry_run)
         } else {
             mutation_script("deploy", payload.dry_run)
@@ -1217,7 +1444,13 @@ impl SkillsExecutor {
             arguments,
         };
         let (result, detail) = self
-            .run(&spec, &script, &metadata, operation_deadline)
+            .run(
+                &target,
+                Some(&action),
+                &script,
+                &metadata,
+                operation_deadline,
+            )
             .await;
         finish_cli(operations, &operation.id, result, detail, "deploy").await
     }
@@ -1228,12 +1461,17 @@ impl SkillsExecutor {
         for agent in &payload.agents {
             validate_id(agent, "an agent id")?;
         }
-        let spec = self
-            .resolve(&payload.machine_id, &payload.endpoint_id, &payload.auth)
+        let target = self
+            .resolve(
+                &operation.id,
+                &payload.machine_id,
+                &payload.endpoint_id,
+                &payload.auth,
+            )
             .await?;
         // Every external root is refused on Windows, so the POSIX root check
         // runs only for the Bash scripts.
-        if is_windows(&spec) {
+        if is_windows(&target) {
             if let Some(detail) = windows_mutation_refusal(
                 &payload.skill_id,
                 &payload.agents,
@@ -1247,7 +1485,7 @@ impl SkillsExecutor {
         }
         // The version gate runs before every mutation.
         let operation_deadline = deadline(payload.timeout_seconds);
-        match self.version_gate(&spec, operation_deadline).await {
+        match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
                 return complete_failure(
@@ -1292,7 +1530,12 @@ impl SkillsExecutor {
             .map_err(|error| error.to_string())?;
         let mut arguments = vec![payload.skill_id.clone()];
         arguments.extend(payload.agents.iter().cloned());
-        let script = if is_windows(&spec) {
+        let action = SkillsAction::Undeploy {
+            skill: payload.skill_id.clone(),
+            agents: payload.agents.clone(),
+            dry_run: payload.dry_run,
+        };
+        let script = if is_windows(&target) {
             skills_windows::mutation_script("undeploy", payload.dry_run)
         } else {
             mutation_script("undeploy", payload.dry_run)
@@ -1303,7 +1546,13 @@ impl SkillsExecutor {
             arguments,
         };
         let (result, detail) = self
-            .run(&spec, &script, &metadata, operation_deadline)
+            .run(
+                &target,
+                Some(&action),
+                &script,
+                &metadata,
+                operation_deadline,
+            )
             .await;
         finish_cli(operations, &operation.id, result, detail, "undeploy").await
     }
@@ -1311,13 +1560,13 @@ impl SkillsExecutor {
     /// The version gate shared by every kind: the CLI must identify
     /// itself in a documented shape with a version at or below the tested
     /// one. A failure names the reason; `None` means the gate passed.
-    async fn version_gate(&self, spec: &SshConnectionSpec, deadline: Duration) -> GateOutcome {
+    async fn version_gate(&self, target: &Target, deadline: Duration) -> GateOutcome {
         let metadata = ScriptMetadata {
             working_directory: String::new(),
             environment: Vec::new(),
             arguments: Vec::new(),
         };
-        let script = if is_windows(spec) {
+        let script = if is_windows(target) {
             skills_windows::gate_script()
         } else {
             r#"for fleet_candidate in "$HOME/.local/bin/skills-manager-cli" "$(command -v skills-manager-cli 2>/dev/null)"; do
@@ -1332,7 +1581,15 @@ printf '{"version64":"%s"}\n' "$(printf '%s' "$fleet_version" | base64 -w0)"
 "#
             .to_owned()
         };
-        let (result, detail) = self.run(spec, &script, &metadata, deadline).await;
+        let (result, detail) = self
+            .run(
+                target,
+                Some(&SkillsAction::VersionGate {}),
+                &script,
+                &metadata,
+                deadline,
+            )
+            .await;
         let Some(result) = result else {
             return GateOutcome::Connection {
                 detail: detail.unwrap_or_else(|| "the gate produced no result".to_owned()),
@@ -1827,8 +2084,11 @@ fn validate_root(root: &str) -> Result<(), String> {
 }
 
 /// Whether the resolved endpoint is driven through the Windows scripts.
-fn is_windows(spec: &SshConnectionSpec) -> bool {
-    spec.guest_os == fleet_core::GuestOs::Windows
+fn is_windows(target: &Target) -> bool {
+    match target {
+        Target::Ssh(spec) => spec.guest_os == fleet_core::GuestOs::Windows,
+        Target::Node { .. } => true,
+    }
 }
 
 /// A value checked before it reaches a Windows native program: what it is

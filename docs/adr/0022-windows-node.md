@@ -36,7 +36,7 @@ ADR 0021 deferred `fleetd` for one main reason: a Windows service runs as LocalS
 ## Consequences
 
 - One command enrolls a workstation, and a laptop that was off reconnects by itself.
-- Until slice 2, a node-only machine is visible but its skills are not managed. A workstation that needs skills now uses the ADR 0021 route.
+- Skills probe, deploy, undeploy and catalog rollouts run over the node route (slice 2); library and preset operations have no Windows form on either route.
 - There are two Windows routes to maintain. A machine may have both endpoints.
 - The local status surface (the Unix socket) is not offered on Windows in slice 1; a named pipe with peer checks is separate work.
 

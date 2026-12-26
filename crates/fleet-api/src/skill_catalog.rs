@@ -201,7 +201,7 @@ pub struct CatalogRolloutRequest {
     pub version_id: String,
     /// Target machine id.
     pub machine_id: String,
-    /// SSH endpoint id.
+    /// The endpoint id: SSH, or a Windows node.
     pub endpoint_id: String,
     /// SSH authentication mode.
     pub auth: crate::skills::SkillsAuthDto,
@@ -520,7 +520,9 @@ pub(crate) async fn authorize_rollout(
         .get(st.authorizer.as_ref(), p, &request.machine_id, now())
         .await
         .map_err(|error| crate::machines::map_machine_error(&error, cid))?;
-    let endpoint = machine
+    // Either endpoint kind can take a rollout: SSH, or the machine's own
+    // Windows node (ADR 0022).
+    machine
         .endpoints
         .iter()
         .find(|endpoint| endpoint.id == request.endpoint_id)
@@ -535,12 +537,6 @@ pub(crate) async fn authorize_rollout(
                 cid,
             )
         })?;
-    if endpoint.kind != fleet_core::EndpointKind::Ssh {
-        return Err(crate::machines::invalid_request(
-            "catalog rollout requires an SSH endpoint",
-            cid,
-        ));
-    }
     let version = service(st, cid)?
         .get_version(st.authorizer.as_ref(), p, &request.version_id)
         .await

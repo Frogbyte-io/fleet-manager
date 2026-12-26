@@ -284,6 +284,9 @@ jobs:
           rust: 'true'
       - run: cargo build -p fleetctl -p fleetd --bins --locked
       - run: node packages/fleet/test/windows-e2e.mjs target/debug
+      # The node's skills runner under the machine's own Windows PowerShell.
+      - run: cargo test -p fleet-provider-skills-manager --lib --locked
+      - run: cargo test -p fleetd --lib --locked commands
       - if: failure()
         shell: bash
         run: cat "$LOCALAPPDATA/fleet/node/fleetd.log" || true

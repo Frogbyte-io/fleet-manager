@@ -1637,6 +1637,20 @@ struct Enrolled {
     skills_manager: Value,
 }
 
+/// The machine a `fleet` skill rollout goes to.
+pub(crate) struct SkillsTarget<'a> {
+    /// The machine.
+    pub(crate) machine_id: &'a str,
+    /// The endpoint the skills operations use.
+    pub(crate) endpoint_id: &'a str,
+    /// The controller's Skills Manager follow-up, as it reported it.
+    pub(crate) follow_up: &'a Value,
+    /// The agents to deploy to; every installed one when empty.
+    pub(crate) agents: &'a [String],
+    /// The bound on each wait, in seconds.
+    pub(crate) timeout: u64,
+}
+
 /// An onboarding draft whose host key, as the controller saw it, is this
 /// machine's own. Dropping it cancels the draft.
 struct Verified<'a> {
@@ -1911,13 +1925,12 @@ fn enroll(
 /// Follows Skills Manager to a fresh snapshot and rolls out the `fleet`
 /// skill. Answers the `skills` part of the summary and whether it failed.
 #[allow(clippy::too_many_lines)]
-fn deploy_skills(
+pub(crate) fn deploy_skills(
     client: &reqwest::blocking::Client,
     invocation: &Invocation,
-    args: &JoinArgs,
-    enrolled: &Enrolled,
+    target: &SkillsTarget<'_>,
 ) -> (Value, Value, bool) {
-    let mut manager = json!({ "followUp": enrolled.skills_manager.clone() });
+    let mut manager = json!({ "followUp": target.follow_up });
     let failed = |manager: Value, reason: String| {
         (
             manager,
@@ -1926,21 +1939,21 @@ fn deploy_skills(
         )
     };
     // The install the add queued, or a plain probe of what is installed.
-    let probe_id = if enrolled.skills_manager["status"] == "queued" {
-        enrolled.skills_manager["operationId"]
+    let probe_id = if target.follow_up["status"] == "queued" {
+        target.follow_up["operationId"]
             .as_str()
             .unwrap_or_default()
             .to_owned()
     } else {
         {
-            if let Some(reason) = enrolled.skills_manager["reason"].as_str() {
+            if let Some(reason) = target.follow_up["reason"].as_str() {
                 step(&format!("Skills Manager install not queued: {reason}"));
             }
             match post(
                 client,
                 invocation,
-                &format!("/api/v1/machines/{}/skills/operations", enrolled.machine_id),
-                Some(&probe_body(&enrolled.machine_id, &enrolled.endpoint_id)),
+                &format!("/api/v1/machines/{}/skills/operations", target.machine_id),
+                Some(&probe_body(target.machine_id, target.endpoint_id)),
             ) {
                 Ok(started) => started["data"]["id"]
                     .as_str()
@@ -1954,7 +1967,7 @@ fn deploy_skills(
     };
     step(&format!("waiting for skills.probe {probe_id}"));
     manager["operationId"] = json!(probe_id);
-    let probe = match crate::wait_for_operation(client, invocation, &probe_id, args.timeout) {
+    let probe = match crate::wait_for_operation(client, invocation, &probe_id, target.timeout) {
         Ok(body) => body["data"].clone(),
         Err(error) => return failed(manager, error.message),
     };
@@ -1968,18 +1981,18 @@ fn deploy_skills(
             ),
         );
     }
-    let agents = if args.agents.is_empty() {
+    let agents = if target.agents.is_empty() {
         match get(
             client,
             invocation,
-            &format!("/api/v1/machines/{}/skills", enrolled.machine_id),
+            &format!("/api/v1/machines/{}/skills", target.machine_id),
             &[],
         ) {
             Ok(snapshot) if snapshot["data"]["availability"] != "available" => {
                 return failed(
                     manager,
                     format!(
-                        "Skills Manager is {} on the machine (the controller installs it after an add when \
+                        "Skills Manager is {} on the machine (the controller installs it on a new machine when \
                          FLEET_SKILLS_MANAGER_AUTO_INSTALL is on; install skills-manager-cli by hand otherwise)",
                         snapshot["data"]["availability"]
                             .as_str()
@@ -1996,7 +2009,7 @@ fn deploy_skills(
             }
         }
     } else {
-        args.agents.clone()
+        target.agents.to_vec()
     };
     if agents.is_empty() {
         return (
@@ -2004,7 +2017,7 @@ fn deploy_skills(
             json!({
                 "status": "skipped",
                 "agents": [],
-                "reason": "Skills Manager reports no coding agent installed; install one, then run the join again with --resume",
+                "reason": "Skills Manager reports no coding agent installed; install one, then run the same command again",
             }),
             false,
         );
@@ -2043,8 +2056,8 @@ fn deploy_skills(
         &[],
         Some(&rollout_body(
             &version_id,
-            &enrolled.machine_id,
-            &enrolled.endpoint_id,
+            target.machine_id,
+            target.endpoint_id,
             &agents,
         )),
         uuid::Uuid::now_v7().to_string(),
@@ -2054,7 +2067,8 @@ fn deploy_skills(
         Ok(body) => body["data"]["id"].as_str().unwrap_or_default().to_owned(),
         Err(error) => return failed(manager, format!("the rollout was refused: {error}")),
     };
-    let rollout = match crate::wait_for_operation(client, invocation, &operation_id, args.timeout) {
+    let rollout = match crate::wait_for_operation(client, invocation, &operation_id, target.timeout)
+    {
         Ok(body) => body["data"].clone(),
         Err(error) => return failed(manager, error.message),
     };
@@ -2084,6 +2098,7 @@ pub(crate) fn run(invocation: &Invocation, args: &JoinArgs) -> Result<(String, u
 /// Fails, before the machine is added, on any refusal; the draft the join
 /// created is cancelled. After the add, a skills failure is reported in the
 /// summary with exit code 1 instead.
+#[allow(clippy::too_many_lines)]
 pub fn run_on(
     invocation: &Invocation,
     args: &JoinArgs,
@@ -2170,7 +2185,17 @@ pub fn run_on(
             false,
         )
     } else {
-        deploy_skills(&client, invocation, args, &enrolled)
+        deploy_skills(
+            &client,
+            invocation,
+            &SkillsTarget {
+                machine_id: &enrolled.machine_id,
+                endpoint_id: &enrolled.endpoint_id,
+                follow_up: &enrolled.skills_manager,
+                agents: &args.agents,
+                timeout: args.timeout,
+            },
+        )
     };
     let summary = json!({
         "machineId": enrolled.machine_id,
