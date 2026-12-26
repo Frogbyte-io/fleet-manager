@@ -6279,6 +6279,68 @@
         }
       }
     },
+    "/api/v1/machines/node": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Registers a machine reached only through its own `fleetd`, with no SSH\nendpoint. It reads `agentless` until its node enrolls with a token from\n`createEnrollmentToken`.",
+        "description": "# Errors\n\nReturns the public error envelope on refusal or backend failure.",
+        "operationId": "registerNodeMachine",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterNodeMachineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The machine is registered and waits for its node to enroll.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource_MachineDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The name, a tag, or a group is malformed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not create machines.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine name is already taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/onboarding/drafts": {
       "get": {
         "tags": [
@@ -26315,6 +26377,38 @@
             "description": "The token from the review call (required by the register call only)."
           }
         }
+      },
+      "RegisterNodeMachineRequest": {
+        "type": "object",
+        "description": "The registration of a machine reached only through its own `fleetd`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Operator notes."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Initial groups."
+          },
+          "name": {
+            "type": "string",
+            "description": "The machine's unique name."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Initial tags."
+          }
+        },
+        "additionalProperties": false
       },
       "RegisterReviewDto": {
         "type": "object",

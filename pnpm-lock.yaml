@@ -139,6 +139,8 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
+  packages/fleet: {}
+
 packages:
 
   '@asamuzakjp/css-color@4.1.2':

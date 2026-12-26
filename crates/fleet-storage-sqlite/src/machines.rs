@@ -52,7 +52,7 @@ impl MachinePort for MachineRepository {
             .await;
         if let Err(error) = inserted {
             if is_unique_violation(&error) {
-                return Err(PortFailure::Backend {
+                return Err(PortFailure::Conflict {
                     detail: format!("the machine name {:?} is already taken", registration.name),
                 });
             }

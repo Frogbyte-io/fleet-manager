@@ -216,11 +216,43 @@ impl Probe for OsProbe {
     }
 
     fn collect(&self) -> Result<Vec<CapabilityFact>, String> {
-        Ok(vec![
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut facts = vec![
             fact("os", "family", Some(std::env::consts::OS.to_owned())),
             fact("os", "arch", Some(std::env::consts::ARCH.to_owned())),
-        ])
+        ];
+        #[cfg(windows)]
+        facts.extend(windows_os_facts());
+        Ok(facts)
     }
+}
+
+/// The Windows release facts, under the names the agentless probe uses.
+#[cfg(windows)]
+fn windows_os_facts() -> Vec<CapabilityFact> {
+    use crate::windows::{parse_reg_dword, registry, release_of_build};
+    const VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let known = |name: &str, value: Option<String>| match value {
+        Some(value) => fact("os", name, Some(value)),
+        None => unavailable("os", name),
+    };
+    let build = registry(VERSION, "CurrentBuildNumber");
+    let release = build
+        .as_deref()
+        .and_then(|build| build.parse().ok())
+        .and_then(release_of_build)
+        .map(str::to_owned);
+    let revision = registry(VERSION, "UBR").and_then(|data| parse_reg_dword(&data));
+    let full_build = build.map(|build| match revision {
+        Some(revision) => format!("{build}.{revision}"),
+        None => build,
+    });
+    vec![
+        known("windows_release", release),
+        known("edition", registry(VERSION, "EditionID")),
+        known("display_version", registry(VERSION, "DisplayVersion")),
+        known("build", full_build),
+    ]
 }
 
 /// The hostname probe: a file or environment read, never a subprocess.
@@ -278,6 +310,42 @@ impl Probe for HardwareProbe {
         "hardware"
     }
 
+    #[cfg(windows)]
+    fn collect(&self) -> Result<Vec<CapabilityFact>, String> {
+        use crate::windows::registry;
+        const BIOS: &str = r"HKLM\HARDWARE\DESCRIPTION\System\BIOS";
+        const CPU: &str = r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+        let known = |namespace: &str, name: &str, value: Option<String>| match value {
+            Some(value) => fact(namespace, name, Some(value)),
+            None => unavailable(namespace, name),
+        };
+        let maker = registry(BIOS, "SystemManufacturer").unwrap_or_default();
+        let model = registry(BIOS, "SystemProductName");
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        let disk = fs4::total_space(format!(r"{drive}\")).ok();
+        Ok(vec![
+            known(
+                "host",
+                "virtualization",
+                crate::windows::virtualization_of(&maker, model.as_deref().unwrap_or_default())
+                    .map(str::to_owned),
+            ),
+            known("hardware", "model", model),
+            known(
+                "hardware",
+                "cpu_model",
+                registry(CPU, "ProcessorNameString"),
+            ),
+            known(
+                "hardware",
+                "disk_total_bytes",
+                disk.filter(|bytes| *bytes > 0)
+                    .map(|bytes| bytes.to_string()),
+            ),
+        ])
+    }
+
+    #[cfg(not(windows))]
     fn collect(&self) -> Result<Vec<CapabilityFact>, String> {
         Ok(vec![
             Self::virtualization(),
@@ -288,6 +356,7 @@ impl Probe for HardwareProbe {
     }
 }
 
+#[cfg(not(windows))]
 impl HardwareProbe {
     fn virtualization() -> CapabilityFact {
         // The bare-metal answer is exit 1 with "none" on stdout, so judge
@@ -352,6 +421,7 @@ impl HardwareProbe {
 /// The root filesystem's total size in bytes from POSIX `df -kP` output:
 /// the last line's second field, in 1 KiB blocks; a missing, malformed, or
 /// zero total is no fact (unavailable, not an invented zero).
+#[cfg_attr(windows, allow(dead_code))]
 fn root_disk_total_bytes(df_output: &str) -> Option<u64> {
     df_output
         .lines()
@@ -365,6 +435,7 @@ fn root_disk_total_bytes(df_output: &str) -> Option<u64> {
 /// The virtualization kind from `systemd-detect-virt` stdout: non-empty
 /// text is the answer ("none" for bare metal included); empty or missing
 /// output is no fact.
+#[cfg_attr(windows, allow(dead_code))]
 fn virtualization_kind(stdout: &str) -> Option<String> {
     let kind = stdout.trim();
     if kind.is_empty() {

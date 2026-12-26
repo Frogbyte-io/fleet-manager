@@ -111,6 +111,7 @@ pub const API_BASE_PATH: &str = "/api/v1";
         machines::MachineDto,
         machines::GuestLinkDto,
         machines::LinkGuestRequest,
+        machines::RegisterNodeMachineRequest,
         onboarding::AddedMachineDto,
         projects::CheckoutFactDto,
         projects::CheckoutAuthDto,
@@ -412,6 +413,7 @@ pub fn api(state: Arc<operations::ApiState>) -> (Router, utoipa::openapi::OpenAp
                 .routes(routes!(system::stream_fleet_events))
                 .routes(routes!(machines::list_machines))
                 .routes(routes!(machines::get_machine))
+                .routes(routes!(machines::register_node_machine))
                 .routes(routes!(
                     machines::link_machine_guest,
                     machines::unlink_machine_guest

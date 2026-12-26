@@ -17,7 +17,7 @@ use axum::{
 };
 use fleet_application::machine::{
     CapabilityFactView, Endpoint, InventoryObservation, MachineFilter, MachineStatus,
-    MachineUseCaseError, MachineView, Machines,
+    MachineUseCaseError, MachineView, Machines, RegisterNodeMachine,
 };
 use fleet_core::{CorrelationId, ErrorCode, PublicError, RetryClass};
 use serde::{Deserialize, Serialize};
@@ -434,6 +434,98 @@ pub async fn list_machines(
         items: views.into_iter().map(MachineDto::from).collect(),
         page: PageInfo { next_cursor, limit },
     }))
+}
+
+/// The registration of a machine reached only through its own `fleetd`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterNodeMachineRequest {
+    /// The machine's unique name.
+    pub name: String,
+    /// Operator notes.
+    #[serde(default)]
+    pub description: String,
+    /// Initial tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Initial groups.
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+/// Registers a machine reached only through its own `fleetd`, with no SSH
+/// endpoint. It reads `agentless` until its node enrolls with a token from
+/// `createEnrollmentToken`.
+///
+/// # Errors
+///
+/// Returns the public error envelope on refusal or backend failure.
+#[utoipa::path(
+    post,
+    path = "/machines/node",
+    tag = "machines",
+    operation_id = "registerNodeMachine",
+    request_body = RegisterNodeMachineRequest,
+    responses(
+        (
+            status = 201,
+            description = "The machine is registered and waits for its node to enroll.",
+            body = Resource<MachineDto>
+        ),
+        (
+            status = 400,
+            description = "The name, a tag, or a group is malformed.",
+            body = crate::error::ApiError
+        ),
+        (
+            status = 403,
+            description = "The caller may not create machines.",
+            body = crate::error::ApiError
+        ),
+        (
+            status = 409,
+            description = "The machine name is already taken.",
+            body = crate::error::ApiError
+        ),
+    )
+)]
+pub async fn register_node_machine(
+    State(state): State<Arc<crate::operations::ApiState>>,
+    principal: Option<Extension<crate::ActingPrincipal>>,
+    Extension(correlation_id): Extension<CorrelationId>,
+    Json(request): Json<RegisterNodeMachineRequest>,
+) -> Result<(StatusCode, Json<Resource<MachineDto>>), ApiErrorResponse> {
+    let machines = machines_or_error(&state, correlation_id)?;
+    let principal = crate::operations::principal_or_error(principal, correlation_id)?;
+    let machine = machines
+        .register_node(
+            state.authorizer.as_ref(),
+            &principal,
+            &RegisterNodeMachine {
+                name: request.name,
+                description: request.description,
+                tags: request.tags,
+                groups: request.groups,
+            },
+        )
+        .await
+        .map_err(|error| map_machine_error(&error, correlation_id))?;
+    state
+        .events
+        .publish(fleet_application::events::EventKind::MachineChanged);
+    let view = machines
+        .get(
+            state.authorizer.as_ref(),
+            &principal,
+            &machine.id,
+            fleet_core::SystemClock::now_unix_millis(),
+        )
+        .await
+        .map_err(|error| map_machine_error(&error, correlation_id))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(Resource::new(MachineDto::from(view))),
+    ))
 }
 
 /// Reads one machine.
