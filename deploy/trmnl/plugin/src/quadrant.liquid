@@ -24,8 +24,10 @@
     {% render "stat", size: "value--small", label: "Failed ops", value: operations.failed, trend: operations.hourly.failed, spark_height: 22 %}
     {% render "stat", size: "value--small", label: "Leases", value: lab.active, trend: trends.lab_active, spark_height: 22 %}
   </div>
-  {% render "ops_chart", hourly: operations.hourly, height: 64 %}
-  {% render "attention_list", attention: attention, attention_count: attention_count, errors: errors, max: 2 %}
+  {% render "ops_chart", hourly: operations.hourly, height: 42 %}
+  {% comment %} Two lines fit: a "No data" line takes the place of the second item. {% endcomment %}
+  {% if errors.size > 0 %}{% assign quad_max = 1 %}{% else %}{% assign quad_max = 2 %}{% endif %}
+  {% render "attention_list", attention: attention, attention_count: attention_count, errors: errors, max: quad_max, errors_max: 1 %}
 </div>
 {% endif %}
 <div class="title_bar">

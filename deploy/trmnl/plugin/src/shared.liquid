@@ -187,7 +187,8 @@
   {% for line in attention limit: max %}
     <span class="{% if forloop.first %}title title--small lg:title--large{% else %}description lg:description--large{% endif %}" data-clamp="1">{{ line }}</span>
   {% endfor %}
-  {% for line in errors limit: 2 %}
+  {% assign errors_limit = errors_max | default: 2 %}
+  {% for line in errors limit: errors_limit %}
     <span class="description lg:description--large" data-clamp="1">No data: {{ line }}</span>
   {% endfor %}
 {% endif %}
