@@ -651,6 +651,20 @@ impl GatewayService {
         }
     }
 
+    /// The machines with a live, heartbeating session, each with that
+    /// session's boot id.
+    #[must_use]
+    pub fn connected_sessions(&self) -> Vec<(String, String)> {
+        self.registry
+            .all()
+            .into_iter()
+            .filter(|(_, entry)| {
+                *entry.persisted_state.lock().expect("uncontended") == GatewayState::Connected
+            })
+            .map(|(machine_id, entry)| (machine_id, entry.boot_session.clone()))
+            .collect()
+    }
+
     /// The live session registered for a machine, for observability and
     /// tests. None means no open session.
     #[must_use]
@@ -872,6 +886,9 @@ pub struct NodeCommandExecutor {
 /// The default await for node results when the operation carries no
 /// deadline: two minutes covers a slow LAN node with margin.
 pub const DEFAULT_DISPATCH_TIMEOUT_MILLIS: i64 = 120_000;
+
+/// The age of a node's facts from which the next inventory is a full one.
+const DELTA_MAX_FACT_AGE_MILLIS: i64 = 60 * 60 * 1000;
 
 impl NodeCommandExecutor {
     /// Composes the executor: node kinds here, everything else through the
@@ -1121,6 +1138,21 @@ impl NodeCommandExecutor {
     /// as the machine's newest snapshot. Observations are recorded data —
     /// no per-snapshot audit event; the operation's own audit intent is the
     /// trace, so volatile collections cannot flood the ledger.
+    /// Whether a delta is not enough: it leaves unchanged facts out, so they
+    /// keep their old observation time and would age to stale on a machine
+    /// that was just looked at.
+    async fn needs_full_inventory(&self, machine_id: &str) -> Result<bool, String> {
+        let machine = self
+            .machines
+            .get(machine_id)
+            .await
+            .map_err(|failure| format!("the machine is unreadable: {failure}"))?;
+        let oldest = fleet_core::SystemClock::now_unix_millis() - DELTA_MAX_FACT_AGE_MILLIS;
+        Ok(machine.capabilities.iter().any(|fact| {
+            fact.source.starts_with("fleetd/") && fact.observed_at.unix_millis() < oldest
+        }))
+    }
+
     async fn execute_inventory(
         &self,
         operations: &fleet_application::operation::Operations,
@@ -1165,6 +1197,7 @@ impl NodeCommandExecutor {
         // full snapshot the gap rule demands.
         let expected_revision = match payload.expected_revision {
             Some(explicit) => Some(explicit),
+            None if self.needs_full_inventory(&payload.machine_id).await? => None,
             None => self
                 .machines
                 .latest_inventory_revision(&payload.machine_id)
