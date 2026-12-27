@@ -221,6 +221,8 @@ payload carries the report — no new payload variants, no version bump.
   missing baseline answers with a **full snapshot**. A lost delivery
   self-heals: the controller's next `expectedRevision` misses, so the gap
   rule returns the full set.
+  The controller also leaves the expectation out once a recorded fact is over
+  an hour old, because a delta does not confirm the unchanged ones.
 - **Ingestion** upserts the facts into the machine's capability records and
   appends the whole report as the machine's newest snapshot, both with
   provenance. There is deliberately no per-snapshot audit event: snapshots

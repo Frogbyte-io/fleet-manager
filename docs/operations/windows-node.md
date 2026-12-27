@@ -32,8 +32,9 @@ Without Node.js, download
 `--name` sets the machine name (the hostname by default) and `--tag` adds a
 tag. Running the command again updates the programs and keeps the machine's
 identity. An install that was interrupted continues with the same machine.
-Each run also collects the machine's inventory; nothing refreshes it in between
-yet.
+Each run also collects the machine's inventory. When the machine reconnects
+after being off or asleep, the controller collects the inventory and the skills
+state again about half a minute later, unless they are less than ten minutes old.
 
 The first inventory makes the controller install the pinned, checksum-verified
 Skills Manager for that user (unless `FLEET_SKILLS_MANAGER_AUTO_INSTALL` is off).
@@ -56,7 +57,8 @@ shows it `offline`.
 
 ## Check and remove
 
-`fleetctl node status` shows what runs here and what the controller sees.
+`fleetctl node status` shows what runs here and what the controller sees;
+`fleetctl status` answers the same on Windows.
 `fleetctl node uninstall` stops the program, removes the logon entry, the `PATH`
 entry and the state, and revokes the node. The machine record stays until
 `fleetctl machines remove`. Both are in `%LOCALAPPDATA%\fleet\bin`.

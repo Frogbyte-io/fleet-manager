@@ -50,9 +50,10 @@ controller, ask the user to set `FLEET_URL` or the config file.
 
 `status` asks this machine's fleetd over its local socket, which needs no
 controller credentials. Only an explicit `--url <controller>` makes it ask the
-controller directly; `FLEET_URL` and the config file do not. Windows has no
-such socket: there, use `fleetctl --output json node status` for this machine
-and `system` for the controller.
+controller directly; `FLEET_URL` and the config file do not. On Windows it
+answers what `fleetctl node status` does, under `status`: whether this
+machine's node is `running` and `connected`. It exits 1 when it is not
+connected.
 
 On Windows, `fleetctl` is in `%LOCALAPPDATA%\fleet\bin`. If the name is not
 found, this program was started before the machine joined; call it by that path.

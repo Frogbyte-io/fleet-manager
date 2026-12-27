@@ -27,6 +27,8 @@ import OutcomePanel from './OutcomePanel.vue'
 const props = defineProps<{
   target: Target | null
   data: SkillsData
+  /** The only actions to offer; all when unset. */
+  only?: Set<SkillAction>
 }>()
 const input = defineModel<ActionInput>('input', { required: true })
 const emit = defineEmits<{ started: [operation: OperationDto, label: string], settled: [operation: OperationDto, dryRun: boolean] }>()
@@ -48,7 +50,8 @@ const ACTIONS: { value: SkillAction, label: string, group: string }[] = [
   { value: 'presets.deploy', label: 'Deploy preset', group: 'Presets' },
   { value: 'presets.undeploy', label: 'Undeploy preset', group: 'Presets' },
 ]
-const groups = ['Library', 'Deployment', 'Presets']
+const offered = computed(() => ACTIONS.filter(a => !props.only || props.only.has(a.value)))
+const groups = computed(() => ['Library', 'Deployment', 'Presets'].filter(group => offered.value.some(a => a.group === group)))
 
 const action = computed({
   get: () => input.value.action,
@@ -184,7 +187,7 @@ const command = computed(() => (props.target && !missing.value
             :label="group"
           >
             <option
-              v-for="item in ACTIONS.filter(a => a.group === group)"
+              v-for="item in offered.filter(a => a.group === group)"
               :key="item.value"
               :value="item.value"
             >

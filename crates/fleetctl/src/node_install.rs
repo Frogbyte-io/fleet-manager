@@ -622,6 +622,23 @@ impl NodeApi for HttpApi<'_> {
     }
 }
 
+/// `fleetctl status` where there is no local socket: this machine's node, in
+/// the shape the socket's answer has.
+#[cfg(not(unix))]
+pub(crate) fn run_local_status(invocation: &Invocation) -> Result<(String, u8), CliError> {
+    let api = HttpApi {
+        client: crate::http_client()?,
+        invocation,
+    };
+    let summary = status(&SystemHost, &api)?;
+    let healthy = summary["connected"] == true;
+    let text = match invocation.output {
+        Output::Json => json!({ "route": "local", "status": summary }).to_string(),
+        Output::Text => render(&summary),
+    };
+    Ok((text, u8::from(!healthy)))
+}
+
 /// Runs a `node` command on the real machine.
 pub(crate) fn run(invocation: &Invocation, action: &NodeAction) -> Result<(String, u8), CliError> {
     let host = SystemHost;

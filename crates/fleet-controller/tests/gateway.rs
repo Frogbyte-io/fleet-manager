@@ -1193,6 +1193,26 @@ async fn an_inventory_operation_records_facts_and_the_snapshot() {
     assert_eq!(result["mode"], "delta", "{result}");
     assert_eq!(result["facts"], 0, "nothing changed between the rounds");
 
+    // Facts older than an hour are observed again in full: a delta would
+    // leave the unchanged ones to age to stale.
+    sqlx::query("UPDATE machine_capabilities SET observed_at = observed_at - 7200000")
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+    let before = fleet_core::SystemClock::now_unix_millis() - 60_000;
+    let third = harness
+        .create_node_operation("node.inventory", &machine_id, None)
+        .await;
+    assert!(harness.tick().await.completed);
+    let finished = read_operation(&harness, &third.id).await;
+    let result: Value = serde_json::from_str(&finished.result_json.unwrap()).unwrap();
+    assert_eq!(result["mode"], "full", "{result}");
+    let oldest: i64 = sqlx::query_scalar("SELECT MIN(observed_at) FROM machine_capabilities")
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert!(oldest > before, "every fact is confirmed");
+
     // A stale expected revision forces a full snapshot (the gap rule).
     let body = harness
         .gateway
@@ -1413,6 +1433,8 @@ type Answer = (wire::ResultStatus, Value, &'static str);
 /// A node-only machine whose simulated Windows node answers every command
 /// with `answer` and keeps what it was sent.
 struct WindowsNode {
+    credential: String,
+    keys: NodeKeys,
     machine_id: String,
     endpoint_id: String,
     seen: Arc<std::sync::Mutex<Vec<wire::Command>>>,
@@ -1477,6 +1499,8 @@ async fn windows_node(
     WindowsNode {
         machine_id,
         endpoint_id,
+        credential,
+        keys,
         seen,
     }
 }
@@ -1678,6 +1702,96 @@ async fn a_windows_node_is_set_up_and_deployed_to_without_ssh() {
         .map(|command| command.operation_id.as_str())
         .collect();
     assert_eq!(ids.len(), seen.len(), "every command has its own id");
+}
+
+#[tokio::test]
+async fn a_reconnected_windows_node_is_refreshed_once_and_only_when_its_data_is_old() {
+    use fleet_controller::node_refresh::{MIN_AGE, NodeRefresher, SETTLE};
+    let harness = harness().await;
+    let node = windows_node(&harness, healthy_windows).await;
+    let refresher = NodeRefresher::new(
+        harness.gateway.clone(),
+        Arc::new(fleet_storage_sqlite::MachineRepository::new(
+            harness.pool.clone(),
+        )),
+        Arc::new(fleet_storage_sqlite::SkillsRepository::new(
+            harness.pool.clone(),
+        )),
+        harness.operations.clone(),
+    );
+    let (settle, min_age) = (SETTLE.as_millis() as i64, MIN_AGE.as_millis() as i64);
+    let kinds = async |ids: Vec<String>| {
+        let mut kinds = Vec::new();
+        for id in ids {
+            kinds.push(read_operation(&harness, &id).await.kind);
+        }
+        kinds
+    };
+    wait_until(
+        async || !harness.gateway.connected_sessions().is_empty(),
+        "the session must be connected",
+    )
+    .await;
+
+    // Never inventoried: the join does that, not the refresh.
+    let start = fleet_core::SystemClock::now_unix_millis() + 24 * min_age;
+    assert!(refresher.tick(start).await.is_empty());
+    assert!(refresher.tick(start + settle).await.is_empty());
+
+    // Joined: an inventory and the probe it queues.
+    let inventory = json!({ "machineId": node.machine_id });
+    run_operation(&harness, "node.inventory", &inventory).await;
+    run_next(&harness).await;
+    let joined = fleet_core::SystemClock::now_unix_millis();
+
+    // A new session with fresh data changes nothing, now or later.
+    let fresh = NodeRefresher::new(
+        harness.gateway.clone(),
+        Arc::new(fleet_storage_sqlite::MachineRepository::new(
+            harness.pool.clone(),
+        )),
+        Arc::new(fleet_storage_sqlite::SkillsRepository::new(
+            harness.pool.clone(),
+        )),
+        harness.operations.clone(),
+    );
+    assert!(fresh.tick(joined).await.is_empty());
+    assert!(fresh.tick(joined + settle).await.is_empty());
+    assert!(fresh.tick(joined + 3 * min_age).await.is_empty());
+
+    // The machine was away and comes back: both are queued once the session
+    // settled, and only once while it lasts.
+    let mut streams = Vec::new();
+    let mut reconnect = async || {
+        let old = harness.gateway.connected_sessions();
+        let session = harness.prove_session(&node.credential, &node.keys).await;
+        let (stream, _) = connect_node(&harness, &session).await.unwrap();
+        let (mut sink, mut source) = stream.split();
+        send_frame(&mut sink, hello_frame(&node.machine_id, 1, 1)).await;
+        receive_frame(&mut source).await.expect("a Welcome");
+        streams.push((sink, source));
+        wait_until(
+            async || {
+                let live = harness.gateway.connected_sessions();
+                !live.is_empty() && live != old
+            },
+            "the new session must be connected",
+        )
+        .await;
+    };
+    reconnect().await;
+    let back = joined + 4 * min_age;
+    assert!(refresher.tick(back).await.is_empty(), "not settled yet");
+    let queued = kinds(refresher.tick(back + settle).await).await;
+    assert_eq!(queued, ["node.inventory", "skills.probe"]);
+    assert!(refresher.tick(back + 2 * settle).await.is_empty());
+
+    // It drops and returns at once: the last try still counts, then runs out.
+    reconnect().await;
+    assert!(refresher.tick(back + 3 * settle).await.is_empty());
+    assert!(refresher.tick(back + 5 * settle).await.is_empty());
+    let queued = kinds(refresher.tick(back + settle + min_age).await).await;
+    assert_eq!(queued, ["node.inventory", "skills.probe"]);
 }
 
 #[tokio::test]
