@@ -310,6 +310,38 @@ describe('catalog: edit → publish → roll out', () => {
     expect(wrapper.get('[data-testid="version-diff"]').text()).toContain('+ Always pass --output json.')
   })
 
+  it('rolls out through a Windows node without SSH auth', async () => {
+    const windows = [{ namespace: 'os', name: 'family', value: 'windows', status: 'known', observedAt: 0, source: 'fleetd/os/1' }]
+    const node = (id: string) => [{ id: `${id}-node`, kind: 'fleetd', reference: 'node' }]
+    listMachines.mockResolvedValue(ok(page([
+      machine('m1', 'workstation'),
+      machine('m4', 'windows-laptop', { endpoints: node('m4'), capabilities: windows } as Partial<MachineDto>),
+      machine('m5', 'windows-away', { endpoints: node('m5'), capabilities: windows, machineStatus: 'offline' } as Partial<MachineDto>),
+      machine('m6', 'linux-node', { endpoints: node('m6') } as Partial<MachineDto>),
+    ])))
+    const v1 = version('1111111111111111aaaa', entry().content, 1000)
+    listSkillCatalogVersions.mockResolvedValue(ok(page([v1])))
+    previewSkillCatalogRollout.mockResolvedValue(ok({ data: { versionId: v1.id, contentDigest: v1.contentDigest, machineId: 'm4', agents: ['codex'], stagingPath: null, steps: ['deploy'] } }))
+    const { wrapper } = await mountAt('/skills?tab=catalog&entry=cat-fleet')
+    await wrapper.get('[data-testid="editor-rollout"]').trigger('click')
+    const panel = wrapper.get('[data-testid="rollout-panel"]')
+    expect(panel.get('[data-testid="rollout-machine-m6"]').attributes('disabled')).toBeDefined()
+    expect(panel.text()).toContain('node offline')
+
+    // SSH auth matters again as soon as an SSH machine is chosen too.
+    await panel.get('[data-testid="rollout-machine-m4"]').setValue(true)
+    expect(panel.find('[data-testid="rollout-ssh-auth"]').exists()).toBe(false)
+    await panel.get('[data-testid="rollout-machine-m1"]').setValue(true)
+    expect(panel.find('[data-testid="rollout-ssh-auth"]').exists()).toBe(true)
+    await panel.get('[data-testid="rollout-machine-m1"]').setValue(false)
+
+    await panel.get('[data-testid="rollout-agent-codex"]').trigger('click')
+    await panel.get('[data-testid="rollout-preview"]').trigger('click')
+    await flushPromises()
+    expect(previewSkillCatalogRollout).toHaveBeenCalledWith(expect.objectContaining({ machineId: 'm4', endpointId: 'm4-node', auth: { type: 'agent' } }))
+    expect(panel.get('[data-testid="rollout-start"]').attributes('disabled')).toBeUndefined()
+  })
+
   it('shows a held-back update as data with the way out', async () => {
     const v1 = version('1111111111111111aaaa', entry().content, 1000)
     listSkillCatalogVersions.mockResolvedValue(ok(page([v1])))

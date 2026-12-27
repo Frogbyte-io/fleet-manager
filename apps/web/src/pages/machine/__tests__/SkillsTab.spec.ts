@@ -39,14 +39,19 @@ const machine = {
   updatedAt: 0,
 } as unknown as MachineDto
 
-const Host = defineComponent({
-  setup() {
-    provideMachineOperations('m1')
-    return () => h(SkillsTab, { machine })
-  },
-})
+const windowsNode = {
+  ...machine,
+  endpoints: [{ id: 'n1', kind: 'fleetd', reference: 'node' }],
+  capabilities: [{ namespace: 'os', name: 'family', value: 'windows', status: 'known', observedAt: 0, source: 'fleetd/os/1' }],
+} as unknown as MachineDto
 
-async function mountTab() {
+async function mountTab(shown: MachineDto = machine) {
+  const Host = defineComponent({
+    setup() {
+      provideMachineOperations('m1')
+      return () => h(SkillsTab, { machine: shown })
+    },
+  })
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:p(.*)*', component: { render: () => null } }] })
   await router.push('/fleet/machines/m1?tab=skills')
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
@@ -105,7 +110,7 @@ describe('machine Skills tab', () => {
     expect(wrapper.find('[data-testid="skills-action-form"]').exists()).toBe(false)
   })
 
-  it('does not ask for a refresh after a preview', async () => {
+  it('reads the library again after a change, not after a preview', async () => {
     const wrapper = await mountTab()
     await wrapper.get('[data-testid="remove-notes"]').trigger('click')
     await wrapper.get('[data-testid="skills-preview"]').trigger('click')
@@ -113,7 +118,32 @@ describe('machine Skills tab', () => {
     await flushPromises()
     expect(startSkillsOperation).toHaveBeenCalledWith('m1', expect.objectContaining({ operation: 'remove', dryRun: true }))
     expect(wrapper.find('[data-testid="operation-status"]').text()).toContain('succeeded')
-    expect(wrapper.find('[data-testid="skills-probe-hint"]').exists()).toBe(false)
+    expect(getMachineSkills).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="skills-run"]').trigger('click')
+    await wrapper.get('[data-testid="skills-confirm-run"]').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(getMachineSkills).toHaveBeenCalledTimes(2)
+  })
+
+  it('works through a Windows node without SSH, with the actions it has', async () => {
+    const wrapper = await mountTab(windowsNode)
+    expect(wrapper.find('[data-testid="no-ssh-endpoint"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="skills-via-node"]').text()).toContain('no SSH endpoint')
+    expect(wrapper.find('[data-testid="remove-notes"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="skills-action"] option').map(o => o.attributes('value'))).toEqual(['deploy', 'undeploy'])
+
+    await wrapper.get('[data-testid="skills-reference"]').setValue('notes')
+    await wrapper.get('[data-testid="agent-claude_code"]').trigger('click')
+    await wrapper.get('[data-testid="skills-run"]').trigger('click')
+    await flushPromises()
+    expect(startSkillsOperation).toHaveBeenLastCalledWith('m1', expect.objectContaining({ endpointId: 'n1', auth: { type: 'agent' }, direction: 'deploy', skillId: 'notes' }))
+  })
+
+  it('still asks for SSH where the node cannot run skills', async () => {
+    const wrapper = await mountTab({ ...windowsNode, capabilities: [] } as MachineDto)
+    expect(wrapper.find('[data-testid="no-ssh-endpoint"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="skills-probe"]').attributes('disabled')).toBeDefined()
   })
 
   it('unlocks remove only after a successful dry run of the same request', async () => {
