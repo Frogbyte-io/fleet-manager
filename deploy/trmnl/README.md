@@ -17,6 +17,10 @@ would need TRMNL's servers to reach the controller.
 
 ![The full layout with sample data](docs/full.png)
 
+On the larger TRMNL X (1872×1404) the full layout scales up to fill the panel:
+
+![The full layout on a TRMNL X with sample data](docs/full-x.png)
+
 | Layout | Content |
 |---|---|
 | Full (800×480) | Four headline numbers, each with a 24-hour sparkline (machines OK, services up, failed operations, Lab leases); operations started per hour as stacked bars (failures in black); how long the fleet has been all clear (or not) with the trend of items to check and the controller's availability; the items to check; services as a split bar; the runway to the soonest domain expiries |
@@ -139,6 +143,7 @@ API returns in one page.
 cd plugin
 trmnlp serve                  # http://localhost:4567, renders the sample data in .trmnlp.yml
 trmnlp build --png            # writes _build/*.png
+trmnlp build --png --width 1872 --height 1404   # as a TRMNL X
 trmnlp lint
 node --test "../*.test.mjs"
 ```
