@@ -56,7 +56,8 @@ shows it `offline`.
 
 ## Check and remove
 
-`fleetctl node status` shows what runs here and what the controller sees.
+`fleetctl node status` shows what runs here and what the controller sees;
+`fleetctl status` answers the same on Windows.
 `fleetctl node uninstall` stops the program, removes the logon entry, the `PATH`
 entry and the state, and revokes the node. The machine record stays until
 `fleetctl machines remove`. Both are in `%LOCALAPPDATA%\fleet\bin`.
