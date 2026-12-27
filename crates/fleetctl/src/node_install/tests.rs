@@ -6,6 +6,8 @@ struct FakeHost {
     running: Cell<bool>,
     autostart: RefCell<Option<String>>,
     enroll_fails: Cell<bool>,
+    on_path: Cell<bool>,
+    path_fails: Cell<bool>,
     tokens: RefCell<Vec<String>>,
 }
 
@@ -22,6 +24,8 @@ impl FakeHost {
             running: Cell::new(false),
             autostart: RefCell::new(None),
             enroll_fails: Cell::new(false),
+            on_path: Cell::new(false),
+            path_fails: Cell::new(false),
             tokens: RefCell::new(Vec::new()),
         }
     }
@@ -60,6 +64,13 @@ impl NodeHost for FakeHost {
     fn set_autostart(&self, program: Option<&Path>) -> Result<(), String> {
         *self.autostart.borrow_mut() = program.map(|path| path.display().to_string());
         Ok(())
+    }
+    fn set_on_path(&self, bin: &Path, present: bool) -> Result<bool, String> {
+        assert_eq!(bin, self.fleet_dir().unwrap().join("bin"));
+        if self.path_fails.get() {
+            return Err("access denied".to_owned());
+        }
+        Ok(self.on_path.replace(present) != present)
     }
     fn start(&self, program: &Path) -> Result<(), String> {
         assert!(program.is_file());
@@ -184,6 +195,22 @@ fn a_second_install_updates_the_binaries_and_keeps_the_identity() {
         "two"
     );
     assert_eq!(std::fs::read_dir(bin).unwrap().count(), BINARIES.len());
+}
+
+#[test]
+fn fleetctl_goes_on_the_path_once_and_a_refusal_does_not_undo_the_install() {
+    let (host, api) = (FakeHost::new(), FakeApi::default());
+    host.path_fails.set(true);
+    let summary = run_install(&host, &api).unwrap();
+    assert_eq!(summary["connected"], true);
+    assert!(render(&summary).contains("your PATH was not changed: access denied"));
+    host.path_fails.set(false);
+    assert_eq!(run_install(&host, &api).unwrap()["path"]["changed"], true);
+    let again = run_install(&host, &api).unwrap();
+    assert_eq!(again["path"]["changed"], false);
+    assert!(!render(&again).contains("PATH"));
+    assert_eq!(uninstall(&host, &api).unwrap()["path"]["changed"], true);
+    assert!(!host.on_path.get());
 }
 
 #[test]
