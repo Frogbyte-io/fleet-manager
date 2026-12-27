@@ -13,7 +13,7 @@ import {
 import StatusChip from '@/components/fleet/StatusChip.vue'
 
 import { relativeTime } from '../../fleet/inventory'
-import { emptyInput, OPERATION_TIMEOUT_SECONDS, type ActionInput, type SkillAction } from '../../skills/actions'
+import { emptyInput, NODE_ACTIONS, OPERATION_TIMEOUT_SECONDS, skillsRoute, type ActionInput, type SkillAction } from '../../skills/actions'
 import ActionForm from '../../skills/components/ActionForm.vue'
 import { agentShort, parseSkillsData } from '../../skills/model'
 import { MATRIX_KEY, machineSkillsKey } from '../../skills/useSkills'
@@ -53,7 +53,18 @@ const agentNames = computed(() => new Map(data.value.agents.map(a => [a.id, a.na
 
 const endpointId = ref('')
 const auth = ref<SshAuth>({ type: 'agent' })
-const target = computed(() => (endpointId.value !== '' && (auth.value.type === 'agent' || auth.value.path !== '')
+// A Windows machine that joined with one command has no SSH endpoint: its own
+// node runs the probe, deploy and undeploy, without a credential.
+const nodeEndpointId = computed(() => {
+  const route = skillsRoute(props.machine)
+  return route?.via === 'node' ? route.endpointId : null
+})
+const target = computed<{ machineId: string, endpointId: string, auth: SshAuth } | null>(() => {
+  if (nodeEndpointId.value)
+    return { machineId: props.machine.id, endpointId: nodeEndpointId.value, auth: { type: 'agent' } }
+  return sshTarget.value
+})
+const sshTarget = computed(() => (endpointId.value !== '' && (auth.value.type === 'agent' || auth.value.path !== '')
   ? { machineId: props.machine.id, endpointId: endpointId.value, auth: auth.value }
   : null))
 
@@ -90,8 +101,7 @@ async function refresh() {
   ])
 }
 
-const input = ref<ActionInput>(emptyInput('install'))
-const changed = ref(false)
+const input = ref<ActionInput>(emptyInput(nodeEndpointId.value ? 'deploy' : 'install'))
 const formRef = ref<HTMLElement | null>(null)
 
 function prefill(action: SkillAction, reference: string, agents: string[] = []) {
@@ -104,14 +114,9 @@ function onStarted(operation: OperationDto, label: string) {
 }
 
 function onSettled(operation: OperationDto, dryRun: boolean) {
+  // The controller observed the machine again before the operation settled.
   if (operation.state === 'succeeded' && !dryRun)
-    changed.value = true
-}
-
-function onProbeSettled(operation: OperationDto) {
-  void refresh()
-  if (operation.state === 'succeeded')
-    changed.value = false
+    void refresh()
 }
 
 /** Actions need a supported CLI; a machine never probed may still have one. */
@@ -128,7 +133,18 @@ const availabilityTone = computed(() => {
 
 <template>
   <div class="space-y-6">
+    <p
+      v-if="nodeEndpointId"
+      class="text-xs text-fc-muted"
+      data-testid="skills-via-node"
+    >
+      Fleet reaches this machine through its own node, so no SSH endpoint or credential is needed.
+      <template v-if="machine.machineStatus !== 'connected'">
+        {{ ' ' }}<span class="text-fc-warn">The node is {{ machine.machineStatus }}; operations fail until it reconnects.</span>
+      </template>
+    </p>
     <SshAuthFields
+      v-else
       v-model:endpoint-id="endpointId"
       v-model:auth="auth"
       :endpoints="machine.endpoints"
@@ -203,11 +219,6 @@ const availabilityTone = computed(() => {
         >
           Probe skills
         </button>
-        <span
-          v-if="changed"
-          class="text-xs text-fc-muted"
-          data-testid="skills-probe-hint"
-        >An action changed this machine — probe again to refresh the library below.</span>
       </div>
       <p
         v-if="probeError"
@@ -220,7 +231,7 @@ const availabilityTone = computed(() => {
         v-if="probeId"
         :operation-id="probeId"
         label="skills probe"
-        @settled="onProbeSettled"
+        @settled="refresh"
       />
       <CopyFleetctl
         :command="target ? skillsProbeCommand(machine.id, target.endpointId, target.auth) : null"
@@ -318,7 +329,7 @@ const availabilityTone = computed(() => {
                     Undeploy
                   </button>
                   <button
-                    v-if="skill.updateStatus === 'update_available'"
+                    v-if="skill.updateStatus === 'update_available' && !nodeEndpointId"
                     type="button"
                     class="text-fc-info hover:text-fc-ink"
                     @click="prefill('update', skill.id)"
@@ -326,6 +337,7 @@ const availabilityTone = computed(() => {
                     Update
                   </button>
                   <button
+                    v-if="!nodeEndpointId"
                     type="button"
                     class="text-fc-err hover:text-fc-ink"
                     :data-testid="`remove-${skill.id}`"
@@ -370,7 +382,10 @@ const availabilityTone = computed(() => {
               label="active"
               tone="ok"
             />
-            <span class="ml-auto flex gap-2 font-mono text-[10px] uppercase tracking-wider">
+            <span
+              v-if="!nodeEndpointId"
+              class="ml-auto flex gap-2 font-mono text-[10px] uppercase tracking-wider"
+            >
               <button
                 type="button"
                 class="text-fc-info hover:text-fc-ink"
@@ -433,13 +448,18 @@ const availabilityTone = computed(() => {
         v-else
         class="text-xs text-fc-muted"
       >
-        Each action is a durable, audited operation through skills-manager-cli. Remove, adopt, and preset delete preview with a dry run first. Conflicts are reported as paths for you to resolve; Fleet never forces or deletes them.
+        Each action is a durable, audited operation through skills-manager-cli. <template v-if="nodeEndpointId">
+          On Windows Fleet deploys and undeploys; library and preset changes run on Linux only.
+        </template><template v-else>
+          Remove, adopt, and preset delete preview with a dry run first.
+        </template> Conflicts are reported as paths for you to resolve; Fleet never forces or deletes them.
       </p>
       <ActionForm
         v-if="!actionsBlocked"
         v-model:input="input"
         :target="target"
         :data="data"
+        :only="nodeEndpointId ? NODE_ACTIONS : undefined"
         @started="onStarted"
         @settled="onSettled"
       />

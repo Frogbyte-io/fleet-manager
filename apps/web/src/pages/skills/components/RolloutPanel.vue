@@ -16,7 +16,7 @@ import { errorMessage, unwrap } from '../../machine/api'
 import CopyFleetctl from '../../machine/components/CopyFleetctl.vue'
 import OperationStatus from '../../machine/components/OperationStatus.vue'
 import type { SshAuth } from '../../machine/fleetctl'
-import { catalogRolloutCommand, OPERATION_TIMEOUT_SECONDS } from '../actions'
+import { catalogRolloutCommand, OPERATION_TIMEOUT_SECONDS, skillsRoute, type SkillsRoute } from '../actions'
 import { shortDigest } from '../catalog'
 import type { AgentEntry, MatrixColumn } from '../model'
 import { MATRIX_KEY } from '../useSkills'
@@ -38,27 +38,29 @@ const columnById = computed(() => new Map(props.columns.map(c => [c.machineId, c
 
 interface Candidate {
   machine: MachineDto
-  endpointId: string | null
+  route: SkillsRoute | null
   blocked: string | null
   note: string | null
 }
 
 const candidates = computed<Candidate[]>(() => props.machines.map((machine) => {
-  const endpoint = machine.endpoints.find(e => e.kind === 'ssh')
+  const route = skillsRoute(machine)
   const column = columnById.value.get(machine.id)
   let blocked: string | null = null
-  if (!endpoint)
-    blocked = 'no SSH endpoint'
+  if (!route)
+    blocked = 'no SSH endpoint or Windows node'
   else if (column?.state === 'absent')
     blocked = 'skills-manager-cli not installed'
   else if (column?.state === 'unsupported')
     blocked = 'unsupported skills-manager-cli'
   let note: string | null = null
-  if (!blocked && column?.state === 'unobserved')
+  if (!blocked && route?.via === 'node' && machine.machineStatus !== 'connected')
+    note = `node ${machine.machineStatus}`
+  else if (!blocked && column?.state === 'unobserved')
     note = 'never probed'
   else if (!blocked && column?.stale)
     note = 'stale observation'
-  return { machine, endpointId: endpoint?.id ?? null, blocked, note }
+  return { machine, route, blocked, note }
 }).sort((a, b) => a.machine.name.localeCompare(b.machine.name)))
 
 const selected = ref<string[]>([])
@@ -71,13 +73,15 @@ function toggle(list: string[], value: string): string[] {
   return list.includes(value) ? list.filter(v => v !== value) : [...list, value]
 }
 
-const requests = computed<CatalogRolloutRequest[]>(() => candidates.value
-  .filter(c => selected.value.includes(c.machine.id) && !c.blocked && c.endpointId)
+const chosen = computed(() => candidates.value.filter(c => selected.value.includes(c.machine.id) && !c.blocked && c.route))
+// A node takes no credential, so SSH auth matters only for SSH machines.
+const needsSshAuth = computed(() => chosen.value.length === 0 || chosen.value.some(c => c.route?.via === 'ssh'))
+const requests = computed<CatalogRolloutRequest[]>(() => chosen.value
   .map(c => ({
     versionId: props.version.id,
     machineId: c.machine.id,
-    endpointId: c.endpointId!,
-    auth: auth.value,
+    endpointId: c.route!.endpointId,
+    auth: c.route!.via === 'node' ? { type: 'agent' } : auth.value,
     agents: [...chosenAgents.value].sort(),
     timeoutSeconds: OPERATION_TIMEOUT_SECONDS,
   })))
@@ -86,7 +90,7 @@ const missing = computed(() => {
     return 'at least one machine'
   if (chosenAgents.value.length === 0)
     return 'at least one agent'
-  if (authType.value === 'identityFile' && identityPath.value.trim() === '')
+  if (needsSshAuth.value && authType.value === 'identityFile' && identityPath.value.trim() === '')
     return 'an identity file path'
   return null
 })
@@ -162,7 +166,7 @@ const commands = computed(() => (missing.value
     data-testid="rollout-panel"
   >
     <p class="text-fc-muted">
-      Rolls out <span class="font-mono text-fc-ink">{{ version.name }}@{{ shortDigest(version.contentDigest) }}</span> to each machine through its SSH endpoint: stage into Fleet's own directory, install or update with skills-manager-cli, deploy to the chosen agents, verify.
+      Rolls out <span class="font-mono text-fc-ink">{{ version.name }}@{{ shortDigest(version.contentDigest) }}</span> to each machine through its SSH endpoint, or through its own node on Windows: stage into Fleet's own directory, install or update with skills-manager-cli, deploy to the chosen agents, verify.
     </p>
 
     <fieldset>
@@ -190,6 +194,10 @@ const commands = computed(() => (missing.value
             @change="selected = toggle(selected, c.machine.id)"
           >
           <span class="font-mono">{{ c.machine.name }}</span>
+          <span
+            v-if="c.route?.via === 'node'"
+            class="font-mono text-[10px] text-fc-faint"
+          >via node</span>
           <span
             v-if="c.blocked"
             class="text-fc-faint"
@@ -228,7 +236,11 @@ const commands = computed(() => (missing.value
       </div>
     </fieldset>
 
-    <div class="flex flex-wrap items-end gap-3">
+    <div
+      v-if="needsSshAuth"
+      class="flex flex-wrap items-end gap-3"
+      data-testid="rollout-ssh-auth"
+    >
       <label class="flex flex-col gap-1">
         <span class="fc-kicker">SSH auth</span>
         <select

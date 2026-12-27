@@ -3,7 +3,7 @@
 // and how a settled operation's conflict data reads. Mirrors fleetctl's
 // `parse_skills_command` and fleet-api `start_skills_operation`.
 
-import type { CatalogContentDto, CatalogRolloutRequest, StartSkillsOperationRequest } from '@frogbyte-io/fleet-api-client'
+import type { CatalogContentDto, CatalogRolloutRequest, MachineDto, StartSkillsOperationRequest } from '@frogbyte-io/fleet-api-client'
 
 import { shellQuote, type SshAuth } from '../machine/fleetctl'
 
@@ -33,6 +33,25 @@ export const PREVIEW_FIRST = new Set<SkillAction>(['remove', 'adopt', 'presets.d
 export const DRY_RUNNABLE = new Set<SkillAction>([
   'remove', 'adopt', 'set-source', 'deploy', 'undeploy', 'presets.deploy', 'presets.undeploy', 'presets.delete',
 ])
+
+/** Actions a Windows machine's own node can run (fleetd's `node.skills`). */
+export const NODE_ACTIONS = new Set<SkillAction>(['deploy', 'undeploy'])
+
+export interface SkillsRoute {
+  endpointId: string
+  /** `node` needs no SSH endpoint or credential: the machine connects out to the controller. */
+  via: 'ssh' | 'node'
+}
+
+/** How skills operations reach a machine, or null when nothing can. Nodes run them on Windows only. */
+export function skillsRoute(machine: Pick<MachineDto, 'endpoints' | 'capabilities'>): SkillsRoute | null {
+  const ssh = machine.endpoints.find(e => e.kind === 'ssh')
+  if (ssh)
+    return { endpointId: ssh.id, via: 'ssh' }
+  const node = machine.endpoints.find(e => e.kind === 'fleetd')
+  const windows = machine.capabilities.some(c => c.namespace === 'os' && c.name === 'family' && c.value?.toLowerCase() === 'windows')
+  return node && windows ? { endpointId: node.id, via: 'node' } : null
+}
 
 /** Actions that take `--yes` / `confirm: true`. */
 export const CONFIRMED = new Set<SkillAction>(['remove', 'presets.delete'])
