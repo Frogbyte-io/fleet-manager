@@ -26,7 +26,7 @@ On the larger TRMNL X (1872×1404) the full layout scales up to fill the panel:
 | Full (800×480) | Four headline numbers, each with a 24-hour sparkline (machines OK, services up, failed operations, Lab leases); operations started per hour as stacked bars (failures in black); how long the fleet has been all clear (or not) with the trend of items to check and the controller's availability; the items to check; services as a split bar; the runway to the soonest domain expiries |
 | Half horizontal | The headline sparklines and the items to check on one line |
 | Half vertical | The headline sparklines in a 2×2 grid, the operations chart and the items to check |
-| Quadrant | The number of items to check (or OK and the clear streak) over its trend |
+| Quadrant | The number of items to check (or OK and the clear streak) over its trend. On a TRMNL X: the headline sparklines, the operations chart and the first two items to check |
 
 | Half vertical | Quadrant, all clear | Controller unreachable |
 |---|---|---|

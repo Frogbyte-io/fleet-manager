@@ -1,4 +1,4 @@
-<div class="layout layout--col layout--center gap--xsmall">
+<div class="fl-quad-simple{% if updated != blank and controller.reachable %} fl-quad-small-only{% endif %} layout layout--col layout--center gap--xsmall">
   {% if updated == blank %}
     <span class="value value--small">Waiting</span>
     <span class="label">for the first update</span>
@@ -12,6 +12,22 @@
     {% if attention.size > 0 %}<span class="description" data-clamp="1">{{ attention.first }}</span>{% endif %}
   {% endif %}
 </div>
+{% comment %} TRMNL X quadrants have room for a compact version of the full page (styles in shared.liquid). {% endcomment %}
+{% if updated != blank and controller.reachable %}
+{% assign machines_ok = machines.total | minus: machines.offline | minus: machines.stale %}
+{% assign machines_value = machines_ok | append: "/" | append: machines.total %}
+{% assign services_value = services.running | append: "/" | append: services.total %}
+<div class="fl-quad-rich layout layout--col layout--top layout--stretch-x">
+  <div class="grid grid--cols-4 gap--small">
+    {% render "stat", size: "value--small", label: "Machines", value: machines_value, trend: trends.machines_ok, spark_height: 22 %}
+    {% render "stat", size: "value--small", label: "Services", value: services_value, trend: trends.services_running, spark_height: 22 %}
+    {% render "stat", size: "value--small", label: "Failed ops", value: operations.failed, trend: operations.hourly.failed, spark_height: 22 %}
+    {% render "stat", size: "value--small", label: "Leases", value: lab.active, trend: trends.lab_active, spark_height: 22 %}
+  </div>
+  {% render "ops_chart", hourly: operations.hourly, height: 64 %}
+  {% render "attention_list", attention: attention, attention_count: attention_count, errors: errors, max: 2 %}
+</div>
+{% endif %}
 <div class="title_bar">
   <span class="title">Fleet</span>
   <span class="instance">{{ updated }}</span>

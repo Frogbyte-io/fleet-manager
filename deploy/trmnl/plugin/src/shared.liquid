@@ -25,6 +25,10 @@
   .screen--lg .view--full .fl-details .fl-spark { height: 28px; }
   .screen--lg .view--full .fl-runway-track { height: 16px; }
   .screen--lg .view--full .fl-runway-days { width: 56px; }
+  /* Quadrant: a compact page on the TRMNL X, the item count alone on 800x480. */
+  .fl-quad-rich { display: none; }
+  .screen--lg .fl-quad-rich { display: flex; justify-content: space-between; }
+  .screen--lg .fl-quad-small-only { display: none; }
 </style>
 
 {% comment %} A sparkline of hourly values (nulls are gaps), scaled min to max. {% endcomment %}
