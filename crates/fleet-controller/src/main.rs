@@ -1492,6 +1492,23 @@ fn run_serve(mut config: fleet_config::ControllerConfig) -> ExitCode {
         };
         let sweeper_operations = worker_operations.clone();
         let poller_operations = worker_operations.clone();
+        // #665: a Windows node that reconnects is looked at again.
+        let (refresh_shutdown, refresh_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let refresh_handle = services.as_ref().map(|services| {
+            let refresher = fleet_controller::node_refresh::NodeRefresher::new(
+                services.gateway.clone(),
+                std::sync::Arc::new(fleet_storage_sqlite::MachineRepository::new(
+                    store.pool().clone(),
+                )),
+                std::sync::Arc::new(fleet_storage_sqlite::SkillsRepository::new(
+                    store.pool().clone(),
+                )),
+                worker_operations.clone(),
+            );
+            tokio::spawn(std::sync::Arc::new(refresher).run(async move {
+                let _ = refresh_shutdown_rx.await;
+            }))
+        });
         let worker_host = WorkerHost::new(worker_operations, executor, 4);
         let worker_handle = tokio::spawn(async move {
             worker_host
@@ -1986,6 +2003,10 @@ fn run_serve(mut config: fleet_config::ControllerConfig) -> ExitCode {
         }
         let _ = enrich_shutdown.send(());
         if let Some(handle) = enrich_handle {
+            let _ = handle.await;
+        }
+        let _ = refresh_shutdown.send(());
+        if let Some(handle) = refresh_handle {
             let _ = handle.await;
         }
         let _ = poller_shutdown.send(());

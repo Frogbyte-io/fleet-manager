@@ -43,6 +43,7 @@ pub mod machine_terminal;
 pub mod machine_usb;
 pub mod mise;
 pub mod node_crypto;
+pub mod node_refresh;
 pub mod onboard;
 pub mod persistent_machines;
 pub mod proxmox_console;
