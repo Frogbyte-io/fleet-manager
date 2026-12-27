@@ -9,7 +9,9 @@
 //!    this state directory already belongs to;
 //! 3. has `fleetd` enroll with a single-use token passed on standard input;
 //! 4. adds the logon entry under `HKCU`, starts the background program, and
-//!    waits until the controller reports the machine connected;
+//!    waits until the controller reports the machine connected. The
+//!    programs' directory goes on the user's `PATH`, because the `fleet`
+//!    skill calls `fleetctl` by name;
 //! 5. has the controller collect the inventory, waits for the Skills Manager
 //!    install that queues, and rolls the `fleet` skill out to the agents.
 //!
@@ -152,6 +154,13 @@ pub trait NodeHost {
     ///
     /// Fails when Windows refuses the change.
     fn set_autostart(&self, program: Option<&Path>) -> Result<(), String>;
+    /// Puts `bin` on the user's `PATH`, or takes it off. Answers whether that
+    /// changed anything; the rest of the value stays as it was.
+    ///
+    /// # Errors
+    ///
+    /// Fails when Windows refuses the change.
+    fn set_on_path(&self, bin: &Path, present: bool) -> Result<bool, String>;
     /// Starts the background program, detached from this console.
     ///
     /// # Errors
@@ -320,6 +329,15 @@ fn step(text: &str) {
     eprintln!("fleetctl: {text}");
 }
 
+/// Changes the user's `PATH`. The node works without it, so a failure is
+/// part of the summary.
+fn change_path(host: &dyn NodeHost, bin: &Path, present: bool) -> Value {
+    match host.set_on_path(bin, present) {
+        Ok(changed) => json!({ "changed": changed, "problem": null }),
+        Err(problem) => json!({ "changed": false, "problem": problem }),
+    }
+}
+
 /// Installs or updates the node.
 ///
 /// # Errors
@@ -389,6 +407,10 @@ pub fn install(
     host.set_autostart(Some(&background)).map_err(error)?;
     host.start(&background).map_err(error)?;
     step("started the background program; it starts again at logon");
+    let path_entry = change_path(host, &bin, true);
+    if path_entry["changed"] == true {
+        step("added fleetctl to your PATH; programs that are already open do not see it yet");
+    }
 
     let deadline = Instant::now() + wait;
     let path = format!("/api/v1/machines/{machine_id}");
@@ -424,6 +446,7 @@ pub fn install(
         "skillsManager": { "followUp": skills_manager },
         "problem": problem,
         "binDir": bin,
+        "path": path_entry,
         "logFile": state_dir.join("fleetd.log"),
     }))
 }
@@ -511,6 +534,7 @@ pub fn uninstall(host: &dyn NodeHost, api: &dyn NodeApi) -> Result<Value, CliErr
     let machine_id = read_id(&state_dir.join("machine-id"));
     host.set_autostart(None).map_err(error)?;
     host.stop(&state_dir).map_err(error)?;
+    let path_entry = change_path(host, &root.join("bin"), false);
     // An identity that is already gone needs no revoke.
     let problem = machine_id.as_ref().and_then(|id| {
         let node = format!("/api/v1/machines/{id}/node");
@@ -531,6 +555,7 @@ pub fn uninstall(host: &dyn NodeHost, api: &dyn NodeApi) -> Result<Value, CliErr
         "action": "uninstall",
         "machineId": machine_id,
         "revoked": machine_id.is_some() && problem.is_none(),
+        "path": path_entry,
         "problem": problem,
     }))
 }
@@ -641,7 +666,11 @@ pub fn render(summary: &Value) -> String {
     let problem = summary["problem"]
         .as_str()
         .map(|problem| format!("\n  problem: {problem}"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        + &summary["path"]["problem"]
+            .as_str()
+            .map(|problem| format!("\n  your PATH was not changed: {problem}"))
+            .unwrap_or_default();
     let skills = match summary["skills"]["status"].as_str() {
         None => String::new(),
         Some("deployed") => {
@@ -712,6 +741,9 @@ impl NodeHost for SystemHost {
     fn set_autostart(&self, _: Option<&Path>) -> Result<(), String> {
         self.fleet_dir().map(|_| ())
     }
+    fn set_on_path(&self, _: &Path, _: bool) -> Result<bool, String> {
+        self.fleet_dir().map(|_| false)
+    }
     fn start(&self, _: &Path) -> Result<(), String> {
         self.fleet_dir().map(|_| ())
     }
@@ -732,6 +764,34 @@ mod windows_host {
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+    /// Edits the user's `Path` value in place: unexpanded, with its registry
+    /// type kept, which neither `setx` nor `reg.exe`'s console output allows.
+    /// Clearing a variable that does not exist makes .NET tell running
+    /// programs that the environment changed.
+    const PATH_SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$bin = $env:FLEET_PATH_ENTRY
+$want = $env:FLEET_PATH_PRESENT -eq '1'
+if ($bin.Contains(';')) { throw 'the directory name contains a semicolon' }
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+if (@($key.GetValueNames()) -contains 'Path') { $kind = $key.GetValueKind('Path') }
+if (@('String', 'ExpandString') -notcontains [string]$kind) { throw 'the Path value is not text' }
+$raw = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+$old = [string]$key.GetValue('Path', '', $raw)
+$others = @($old.Split(';') | Where-Object {
+    [Environment]::ExpandEnvironmentVariables($_).Trim([char]34).TrimEnd('\') -ine $bin.TrimEnd('\')
+})
+$present = $others.Count -ne $old.Split(';').Count
+if ($present -eq $want) { 'unchanged'; exit 0 }
+if (-not $want) { $new = $others -join ';' }
+elseif ($old -eq '') { $new = $bin }
+else { $new = $old.TrimEnd(';') + ';' + $bin }
+if ($new -eq '') { $key.DeleteValue('Path') } else { $key.SetValue('Path', $new, $kind) }
+$key.Close()
+[Environment]::SetEnvironmentVariable('FLEET_PATH_CHANGED', $null, 'User')
+'changed'
+";
 
     fn known(folder: known_folders::KnownFolder) -> Result<PathBuf, String> {
         known_folders::get_known_folder_path(folder)
@@ -865,6 +925,28 @@ mod windows_host {
                 "Windows refused the logon entry: {}",
                 String::from_utf8_lossy(&answer.stderr).trim()
             ))
+        }
+
+        fn set_on_path(&self, bin: &Path, present: bool) -> Result<bool, String> {
+            let powershell = known(known_folders::KnownFolder::System)?
+                .join(r"WindowsPowerShell\v1.0\powershell.exe");
+            let answer = Command::new(powershell)
+                .args(["-NoProfile", "-NonInteractive", "-Command", PATH_SCRIPT])
+                .env("FLEET_PATH_ENTRY", bin)
+                .env("FLEET_PATH_PRESENT", if present { "1" } else { "0" })
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| format!("cannot run PowerShell: {error}"))?;
+            match String::from_utf8_lossy(&answer.stdout).trim() {
+                "changed" if answer.status.success() => Ok(true),
+                "unchanged" if answer.status.success() => Ok(false),
+                _ => Err(String::from_utf8_lossy(&answer.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("PowerShell gave no reason")
+                    .trim()
+                    .to_owned()),
+            }
         }
 
         fn start(&self, program: &Path) -> Result<(), String> {

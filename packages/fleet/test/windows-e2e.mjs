@@ -87,7 +87,27 @@ const fleet = (...argv) => main(argv, release, { base });
 const state = join(process.env.LOCALAPPDATA, 'fleet', 'node');
 const runKey = ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'Fleet'];
 
+// The user's PATH as stored: its type and its unexpanded text.
+const userPath = () => {
+  try {
+    const text = execFileSync('reg', ['query', 'HKCU\\Environment', '/v', 'Path'], { encoding: 'utf8', stdio: 'pipe' });
+    return /Path\s+(REG_\w+)\s+(.*)/.exec(text).slice(1).map((part) => part.trim());
+  } catch {
+    return null;
+  }
+};
+if (process.env.CI) {
+  // A value the edit must not expand, on a machine that is thrown away.
+  const value = 'C:\\Tools;%USERPROFILE%\\own bin';
+  execFileSync('reg', ['add', 'HKCU\\Environment', '/v', 'Path', '/t', 'REG_EXPAND_SZ', '/d', value, '/f']);
+  assert.deepEqual(userPath(), ['REG_EXPAND_SZ', value]);
+}
+const pathBefore = userPath();
+const bin = join(process.env.LOCALAPPDATA, 'fleet', 'bin');
+const pathJoined = pathBefore ? [pathBefore[0], `${pathBefore[1].replace(/;+$/, '')};${bin}`] : ['REG_EXPAND_SZ', bin];
+
 assert.equal(await fleet('join', base, '--name', 'ci'), 0);
+assert.deepEqual(userPath(), pathJoined);
 assert.deepEqual([seen.registered, seen.enrolled, seen.inventories, seen.os], [1, 1, 1, 'windows']);
 assert.match(execFileSync('reg', runKey, { encoding: 'utf8' }), /fleetd-background\.exe/);
 // Protected: nothing inherited, and exactly the user, SYSTEM, Administrators.
@@ -103,6 +123,7 @@ assert.equal(await fleet('status'), 0);
 const before = seen.challenges;
 assert.equal(await fleet('join', base), 0);
 assert.deepEqual([seen.registered, seen.enrolled], [1, 1]);
+assert.deepEqual(userPath(), pathJoined, 'a second join adds nothing');
 assert.equal(readFileSync(join(state, 'node.key'), 'utf8'), key);
 const deadline = Date.now() + 30_000;
 while (seen.challenges <= before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
@@ -111,6 +132,7 @@ assert.ok(seen.challenges > before, 'the node did not come back after the update
 assert.equal(await fleet('uninstall'), 0);
 assert.equal(seen.revoked, 1);
 assert.ok(!existsSync(state));
+assert.deepEqual(userPath(), pathBefore && [pathBefore[0], pathBefore[1].replace(/;+$/, '')]);
 assert.throws(() => execFileSync('reg', runKey, { stdio: 'pipe' }));
 const tasks = execFileSync('tasklist', { encoding: 'utf8' });
 assert.ok(!/fleetd/i.test(tasks), 'a fleetd process is still running');

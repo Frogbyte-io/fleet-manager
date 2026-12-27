@@ -154,7 +154,10 @@ case "$1" in
   skills)
     shift
     case "$1" in
-      list) echo '[{"id":"hello","name":"hello","description":"private text","path":"/secret/skill/path","enabled":true,"preset_ids":["default"],"deployed_to":["claude_code"],"source_ref":"private"}]' ;;
+      list)
+        deployed=$(cat "$HOME/stub-deployed" 2>/dev/null)
+        echo "[{\"id\":\"hello\",\"name\":\"hello\",\"description\":\"private text\",\"path\":\"/secret/skill/path\",\"enabled\":true,\"preset_ids\":[\"default\"],\"deployed_to\":[\"claude_code\"],\"source_ref\":\"private\"}$deployed]"
+        ;;
       check) echo '[{"skill_id":"hello","update_status":"update_available","last_check_error":"/secret/error"}]' ;;
       remove)
         if [ "$2" = conflict ]; then echo '{"ok":false,"code":"TARGET_CONFLICT","message":"blocked","error":{"target_conflict":true,"paths":["/tmp/conflict"],"held_back_removals":["managed"]}}'; exit 2; fi
@@ -169,6 +172,7 @@ case "$1" in
           agents="$agents\"$agent\","
         done
         agents="${agents%,}"
+        printf ',{"id":"%s","name":"%s","enabled":true,"preset_ids":[],"deployed_to":[%s]}' "$skill" "$skill" "$agents" > "$HOME/stub-deployed"
         echo "{\"skillId\":\"$skill\",\"deployedTo\":[$agents]}"
         ;;
       undeploy) echo "{\"skillId\":\"$2\",\"deployedTo\":[]}" ;;
@@ -721,6 +725,18 @@ async fn a_verified_catalog_rollout_records_the_installed_version_and_a_failed_o
     assert!(recorded.iter().all(|i| i.version_id == version
         && i.catalog_id == "builtin-fleet"
         && i.skill_name == "fleet"));
+    // The inventory was taken after the rollout, so it shows the skill.
+    use fleet_application::skills::SkillsPort as _;
+    let snapshot = fixture.snapshots.get(&fixture.machine_id).await.unwrap();
+    let skills = snapshot.expect("an inventory").data["skills"].clone();
+    assert!(
+        skills
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "fleet"),
+        "{skills}"
+    );
 }
 
 #[tokio::test]

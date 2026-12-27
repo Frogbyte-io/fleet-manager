@@ -68,6 +68,8 @@ pub const MAX_SKILLS_TIMEOUT: u64 = MAX_SCRIPT_TIMEOUT;
 /// How long the controller waits past an action's deadline for the node's
 /// answer: the node ends the action itself and then reports it.
 const NODE_ANSWER_MARGIN: Duration = Duration::from_secs(10);
+/// The most a finished change waits for the inventory taken after it.
+const OBSERVE_AFTER_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Where the resolved endpoint's work runs.
 #[derive(Clone, Debug)]
@@ -441,9 +443,17 @@ impl SkillsExecutor {
             } else {
                 referenced_rollout_script()
             };
+            let started = Instant::now();
             let (result, detail) = self
                 .run(&target, Some(&action), &script, &metadata, remaining)
                 .await;
+            self.observe_after(
+                &payload.machine_id,
+                &target,
+                result.as_ref(),
+                remaining.saturating_sub(started.elapsed()),
+            )
+            .await;
             return finish_referenced_rollout(
                 operations,
                 &operation.id,
@@ -510,6 +520,7 @@ impl SkillsExecutor {
         } else {
             catalog_rollout_script()
         };
+        let started = Instant::now();
         let (result, detail) = self
             .run(&target, Some(&action), &script, &metadata, remaining)
             .await;
@@ -521,6 +532,13 @@ impl SkillsExecutor {
         {
             return failure.complete(operations, &operation.id).await;
         }
+        self.observe_after(
+            &payload.machine_id,
+            &target,
+            result.as_ref(),
+            remaining.saturating_sub(started.elapsed()),
+        )
+        .await;
         finish_cli(operations, &operation.id, result, detail, "catalog rollout").await
     }
 
@@ -719,12 +737,12 @@ impl SkillsExecutor {
                 fleet_protocol::MAX_COMMAND_PAYLOAD_BYTES / 1024
             ));
         }
-        // One operation can take two steps, and a node replays a command id
-        // it already finished, so each step has its own.
-        let step = if matches!(action, SkillsAction::VersionGate {}) {
-            "gate"
-        } else {
-            "run"
+        // One operation can take several steps, and a node replays a command
+        // id it already finished, so each step has its own.
+        let step = match action {
+            SkillsAction::VersionGate {} => "gate",
+            SkillsAction::Probe { .. } => "probe",
+            _ => "run",
         };
         let command_id = format!("{operation_id}:{step}");
         let command = wire::Command {
@@ -1021,6 +1039,7 @@ impl SkillsExecutor {
             validate_root(root)?;
         }
         let operation_deadline = deadline(payload.timeout_seconds);
+        let started = Instant::now();
         match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
@@ -1125,6 +1144,15 @@ impl SkillsExecutor {
         let (result, detail) = self
             .run(&target, None, &script, &metadata, operation_deadline)
             .await;
+        if !payload.dry_run && payload.skills_root.is_none() {
+            self.observe_after(
+                &payload.machine_id,
+                &target,
+                result.as_ref(),
+                operation_deadline.saturating_sub(started.elapsed()),
+            )
+            .await;
+        }
         finish_cli(operations, &operation.id, result, detail, action).await
     }
 
@@ -1299,21 +1327,7 @@ impl SkillsExecutor {
                     )
                     .await;
                 };
-                if let Some(port) = &self.snapshots {
-                    port.record(&snapshot)
-                        .await
-                        .map_err(|_| "skills snapshot persistence failed".to_owned())?;
-                    // A removed or undeployed skill invalidates Fleet's
-                    // record of the catalog version installed for it.
-                    if let Some(installs) = &self.installs {
-                        fleet_application::catalog_installs::prune_installs(
-                            installs.as_ref(),
-                            &snapshot,
-                        )
-                        .await
-                        .map_err(|_| "catalog install pruning failed".to_owned())?;
-                    }
-                }
+                self.store_snapshot(&snapshot).await?;
                 // Operation results are readable with operations.read. Keep
                 // the sensitive inventory behind the skills.read endpoints.
                 let result_json = serde_json::json!({
@@ -1345,6 +1359,88 @@ impl SkillsExecutor {
                 complete_failure(operations, &operation.id, "connection_failed", &detail).await
             }
             (None, None) => Err("the probe produced neither a result nor a detail".to_owned()),
+        }
+    }
+
+    /// Stores an observation, and drops Fleet's record of a catalog version
+    /// whose skill it shows removed or undeployed.
+    async fn store_snapshot(
+        &self,
+        snapshot: &fleet_application::skills::SkillsSnapshot,
+    ) -> Result<(), String> {
+        let Some(port) = &self.snapshots else {
+            return Ok(());
+        };
+        port.record(snapshot)
+            .await
+            .map_err(|_| "skills snapshot persistence failed".to_owned())?;
+        if let Some(installs) = &self.installs {
+            fleet_application::catalog_installs::prune_installs(installs.as_ref(), snapshot)
+                .await
+                .map_err(|_| "catalog install pruning failed".to_owned())?;
+        }
+        Ok(())
+    }
+
+    /// Observes the machine again after `changed` succeeded, so the stored
+    /// inventory does not predate the change. The change itself is done: a
+    /// failed observation keeps the previous one and is only logged.
+    async fn observe_after(
+        &self,
+        machine_id: &str,
+        target: &Target,
+        changed: Option<&ExecutionResult>,
+        remaining: Duration,
+    ) {
+        let succeeded = |result: &ExecutionResult| {
+            !result.killed_by_deadline && result.exit_code == Some(0) && !result.truncated_stdout
+        };
+        if self.snapshots.is_none()
+            || remaining.is_zero()
+            || !changed.is_some_and(|r| !r.killed_by_deadline && r.exit_code == Some(0))
+        {
+            return;
+        }
+        let script = if is_windows(target) {
+            skills_windows::probe_script()
+        } else {
+            probe_script()
+        };
+        let metadata = ScriptMetadata {
+            working_directory: String::new(),
+            environment: Vec::new(),
+            arguments: Vec::new(),
+        };
+        let action = SkillsAction::Probe {
+            install_sha256: None,
+        };
+        let (result, _) = self
+            .run(
+                target,
+                Some(&action),
+                &script,
+                &metadata,
+                remaining.min(OBSERVE_AFTER_DEADLINE),
+            )
+            .await;
+        let snapshot = result
+            .filter(succeeded)
+            .and_then(|result| {
+                result
+                    .stdout
+                    .lines()
+                    .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            })
+            .filter(|parsed| parsed["inventoryTooLarge"].as_bool() != Some(true))
+            .and_then(|parsed| normalize_probe(machine_id, &parsed));
+        let stored = match &snapshot {
+            Some(snapshot) => self.store_snapshot(snapshot).await,
+            None => Err("the probe gave no usable inventory".to_owned()),
+        };
+        if let Err(reason) = stored {
+            eprintln!(
+                "fleet-controller: the skills inventory of {machine_id} predates its last change: {reason}"
+            );
         }
     }
 
@@ -1380,6 +1476,7 @@ impl SkillsExecutor {
         // degrades explicitly instead of guessing. One deadline covers
         // the gate and the mutation together.
         let operation_deadline = deadline(payload.timeout_seconds);
+        let started = Instant::now();
         match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
@@ -1452,6 +1549,15 @@ impl SkillsExecutor {
                 operation_deadline,
             )
             .await;
+        if !payload.dry_run && payload.skills_root.is_none() {
+            self.observe_after(
+                &payload.machine_id,
+                &target,
+                result.as_ref(),
+                operation_deadline.saturating_sub(started.elapsed()),
+            )
+            .await;
+        }
         finish_cli(operations, &operation.id, result, detail, "deploy").await
     }
 
@@ -1485,6 +1591,7 @@ impl SkillsExecutor {
         }
         // The version gate runs before every mutation.
         let operation_deadline = deadline(payload.timeout_seconds);
+        let started = Instant::now();
         match self.version_gate(&target, operation_deadline).await {
             GateOutcome::Pass => {}
             GateOutcome::Absent => {
@@ -1554,6 +1661,15 @@ impl SkillsExecutor {
                 operation_deadline,
             )
             .await;
+        if !payload.dry_run && payload.skills_root.is_none() {
+            self.observe_after(
+                &payload.machine_id,
+                &target,
+                result.as_ref(),
+                operation_deadline.saturating_sub(started.elapsed()),
+            )
+            .await;
+        }
         finish_cli(operations, &operation.id, result, detail, "undeploy").await
     }
 

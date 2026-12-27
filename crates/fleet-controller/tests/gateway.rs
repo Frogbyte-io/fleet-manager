@@ -1669,6 +1669,8 @@ async fn a_windows_node_is_set_up_and_deployed_to_without_ssh() {
             json!({ "action": "probe", "installSha256": pin.sha256 }),
             json!({ "action": "version-gate" }),
             json!({ "action": "deploy", "skill": "fleet", "agents": ["codex"], "dryRun": false }),
+            // The inventory after the change; it installs nothing.
+            json!({ "action": "probe", "installSha256": null }),
         ]
     );
     let ids: std::collections::HashSet<&str> = seen

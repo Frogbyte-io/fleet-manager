@@ -48,6 +48,7 @@ command says why; run it again to retry.
 | Programs | `%LOCALAPPDATA%\fleet\bin` |
 | Node key, credential, journal, log (`fleetd.log`) | `%LOCALAPPDATA%\fleet\node`, readable by the user, SYSTEM and Administrators only |
 | Logon entry | `Fleet` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Entry for the programs | the user's `PATH` (`HKCU\Environment`); programs already open see it after a restart |
 | Controller address for `fleetctl`, unless one is set | `%APPDATA%\fleet\config.toml` |
 
 The machine is reachable only while that user is logged in; otherwise Fleet
@@ -56,8 +57,8 @@ shows it `offline`.
 ## Check and remove
 
 `fleetctl node status` shows what runs here and what the controller sees.
-`fleetctl node uninstall` stops the program, removes the logon entry and the
-state, and revokes the node. The machine record stays until
+`fleetctl node uninstall` stops the program, removes the logon entry, the `PATH`
+entry and the state, and revokes the node. The machine record stays until
 `fleetctl machines remove`. Both are in `%LOCALAPPDATA%\fleet\bin`.
 
 ## When it fails
