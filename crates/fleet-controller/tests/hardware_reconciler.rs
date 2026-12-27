@@ -1536,10 +1536,16 @@ async fn the_sweeper_spawns_the_reconciler_and_the_audit_carries_no_secret() {
             let _ = stopped.await;
         },
     ));
+    // Its audit event comes after the released row, and stopping in between
+    // drops it (best effort), so the event is what to wait for.
     assert!(
-        eventually(20, || async { rig.row(&reservation).await.0 == "released" }).await,
+        eventually(20, || async {
+            !rig.audit("hardware_reconciled").await.is_empty()
+        })
+        .await,
         "the reconciler ran beside the sweeper"
     );
+    assert_eq!(rig.row(&reservation).await.0, "released");
     let _ = stop.send(());
     tokio::time::timeout(std::time::Duration::from_secs(5), sweeper)
         .await
