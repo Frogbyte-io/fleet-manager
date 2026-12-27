@@ -7,11 +7,12 @@
 // uninstall). The gateway itself is covered by the controller's Linux tests,
 // so the mock reports `connected` once the node presents its credential.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { ASSETS, main } from '../lib/fleet.mjs';
 
 const programs = process.argv[2];
@@ -118,6 +119,12 @@ const key = readFileSync(join(state, 'node.key'), 'utf8');
 
 assert.equal(await fleet('--help').catch(() => 'usage'), 'usage');
 assert.equal(await fleet('status'), 0);
+// What the fleet skill runs first, with the installed program.
+const plain = await promisify(execFile)(join(bin, 'fleetctl.exe'), ['--output', 'json', 'status'], {
+  env: { ...process.env, FLEET_URL: base },
+});
+const local = JSON.parse(plain.stdout);
+assert.deepEqual([local.route, local.status.running, local.status.connected], ['local', true, true]);
 
 // Again: updated while running, same identity, the program is back.
 const before = seen.challenges;

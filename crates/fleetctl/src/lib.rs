@@ -3983,10 +3983,9 @@ pub fn run_with_exit(invocation: &Invocation) -> Result<(String, u8), CliError> 
         #[cfg(unix)]
         return render_routed(invocation, &local_status(&invocation.socket)?, "local")
             .map(|text| (text, 0));
+        // Windows has no such socket; the per-user node answers instead.
         #[cfg(not(unix))]
-        return Err(CliError {
-            message: "the node's local surface is only available on Unix platforms; use `fleetctl node status`, or --url to ask the controller".to_owned(),
-        });
+        return node_install::run_local_status(invocation);
     }
     if invocation.command == Command::Status {
         // The explicit direct-controller override.
